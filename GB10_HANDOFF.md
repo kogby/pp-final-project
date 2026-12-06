@@ -54,7 +54,14 @@ setsid nohup bash scripts/gb10/setup.sh > logs/setup.log 2>&1 < /dev/null &
 tail -f logs/setup.log               # 最後出現 SETUP_DONE 就完成了
 ```
 
-trace 資料（`data/tracelab/steps.parquet`，14 MB）已經放在 repo 裡，clone 下來就有。
+trace 資料（`data/tracelab/steps.parquet`，14 MB）已經放在 repo 裡，clone 下來就有。它是從 TraceLab 的原始資料庫整理出來的 step 表，跑 E3 和畫圖只需要它。
+
+如果你想做 tool call 層級的分析，或想重建 step 表，可以從官方 release 下載原始資料庫（95 MB，sha256 開頭 97715265，跟我們用的是同一份）：
+
+```bash
+curl -L -o data/tracelab/syfi_coding_trace.duckdb \
+  https://github.com/uw-syfi/TraceLab/releases/download/v0.0.1/syfi_coding_trace.duckdb
+```
 
 > [!TIP]
 > **GB10 上已經有環境的話可以略過**
