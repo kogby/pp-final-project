@@ -13,7 +13,9 @@ from matplotlib.patches import Patch
 
 from agentsched.plot import INK2, SERIES, plt, save
 
-COLORS = {"prefill": SERIES[6], "decode": SERIES[0], "tool": SERIES[1], "wait": "#c3c2b7"}
+COLORS = {"prefill": SERIES[6], "decode": SERIES[0], "tool": SERIES[1], "wait": "#c3c2b7",
+          "slot_wait": "#8d8c85", "save": SERIES[3], "restore": SERIES[2],
+          "prefetch": SERIES[5], "gap": "#ecebe6"}
 
 
 def split_llm(log: pd.DataFrame) -> pd.DataFrame:
@@ -42,8 +44,9 @@ def timeline(log: pd.DataFrame, title: str):
     ax.set_xlabel("time (s)")
     ax.grid(axis="y", visible=False)
     ax.set_title(title)
-    ax.legend(handles=[Patch(color=c, label=k) for k, c in COLORS.items()],
-              ncol=4, loc="upper center", bbox_to_anchor=(0.5, -0.25 if len(agents) < 4 else -0.12))
+    present = set(log.kind)
+    ax.legend(handles=[Patch(color=c, label=k) for k, c in COLORS.items() if k in present],
+              ncol=5, loc="upper center", bbox_to_anchor=(0.5, -0.25 if len(agents) < 4 else -0.12))
     return fig
 
 

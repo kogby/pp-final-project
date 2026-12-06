@@ -4,6 +4,7 @@ import pytest
 
 from agentsched.headroom import capped, headroom
 from agentsched.replay import Shape, build_requests
+from agentsched.toolsuite import TOOLS, Cost
 
 
 def steps(L, T, req=None, **extra):
@@ -32,12 +33,44 @@ def test_cap_and_human_wait():
 
 
 def test_build_requests_work_matched():
-    df = steps([1, 1, 1], [9.0, 2.0, 0.0], new_tokens=[100, 5000, 10],
-               output_tokens=[50, 900, 0], tools=[np.array(["Bash"]), np.array(["Edit"]), None])
+    df = steps([1, 1, 1, 1], [9.0, 0.3, 2.0, 0.0], new_tokens=[100, 10, 5000, 10],
+               output_tokens=[50, 5, 900, 0],
+               tools=[np.array(["Bash"]), np.array(["Bash"]), np.array(["Edit"]), None])
     shape = Shape(max_new=2048, max_out=512, max_tool_s=30)
-    (req,) = build_requests(df, [0], {"spin": 3.0, "stream": 3.0, "pandas": 3.0}, shape)
-    a, b, c = req.steps
-    assert a.reps == 3 and a.tool in {"spin", "stream", "pandas"}   # 9 s / 3 s per run
+    cost = Cost(0.2, 1.0)        # 0.2 s startup + 1 s per unit
+    (req,) = build_requests(df, [0], {"spin": cost, "stream": cost, "pandas-small": cost}, shape)
+    a, short, b, c = req.steps
+    assert a.tool in {"spin", "stream", "pandas-small"}
+    assert a.reps == 9 and a.dur_s == pytest.approx(9.2)             # closest to the 9 s call
+    assert short.tool == "sleep" and short.reps == 300               # under s0 + u/2: a wait
     assert b.tool == "sleep" and b.reps == 2000                      # edit -> 2 s wait
     assert b.new_tokens == 2048 and b.out_tokens == 512              # capped
     assert c.tool is None and c.out_tokens == 1                      # last step: no tool
+
+
+def test_cost_and_fixed_work_command():
+    c = Cost(0.2, 1.0)
+    assert [c.units(d) for d in (0.3, 0.71, 2.2, 10.0)] == [0, 1, 2, 10]
+    assert c.wall(3) == pytest.approx(3.2)
+    spin = TOOLS["spin"]
+    assert spin.cmd(7)[-1] == "7" and spin.cmd()[-1] == str(spin.n)
+    assert TOOLS["grep"].n == 0 and "{n}" not in " ".join(TOOLS["grep"].cmd())
+
+
+def test_interference_pins_and_summary():
+    from experiments.interference import argv, parse_pins, summarize
+
+    pins = parse_pins(["spin=17"])
+    assert pins == {"spin": 17}
+    assert argv("spin", pins) == ["taskset", "-c", "17", *TOOLS["spin"].cmd()]
+    assert argv("sleep", pins) == TOOLS["sleep"].cmd()
+    for bad in ("spin", "spin=x", "nope=3"):
+        with pytest.raises(ValueError):
+            parse_pins([bad])
+    cards = pd.DataFrame({"round": [0, 1, 2], "tool": "spin", "batch": 4,
+                          "tool_slowdown": [1.0, 1.2, 0.9], "decode_slowdown": [1.0, 1.0, 1.1],
+                          "decode_tps_alone": [100.0, 120.0, 110.0]})
+    (s,) = summarize(cards).itertuples()
+    assert (s.rounds, s.tool_slowdown_median, s.tool_slowdown_min, s.tool_slowdown_max) == \
+        (3, 1.0, 0.9, 1.2)
+    assert s.decode_slowdown_max == 1.1 and s.decode_tps_alone_median == 110.0

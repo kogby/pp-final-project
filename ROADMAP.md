@@ -34,14 +34,34 @@ at 8k). With local LLM times the single-agent bound is 1.05–1.07x one-step, 1.
 - [x] Profiler (`agentsched/profile.py`): CPU %, RSS, wall time, sampled during a run
 - [x] Interference matrix: tool slowdown under decode, decode slowdown under tool
       (`experiments/interference.py`; measurements paired in time to cancel drift)
-- [ ] Rerun on a machine with active cooling (M4 Air is fanless and throttles; see below)
+- [x] Rerun on a machine with active cooling: GB10, Dec 4 (1 round) and Dec 6 (3 rounds,
+      `--rounds 3 --pin spin=17`; `results/interference/NVIDIA-GB10/`)
 
 M4 data cards (preliminary): interference is two-way and asymmetric. `stream` (bandwidth hog)
-slows decode 2.1–2.3x but is itself unaffected; `pandas` (random access, 1 core) slows 2.6–2.9x
+slows decode 2.1–2.3x; `pandas` (random access, 1 core) slows 2.6–2.9x
 under decode (2x even at 0.85 GB, so not just capacity) while slowing decode only ~1.2x.
 `spin` (pure CPU) and `sleep` do not interact. A scheduler must treat these differently.
+These M4 cards ran `stream` and `spin` for a fixed 5 s, so their own slowdown reads 1.0x
+by construction; since Dec 2 they do fixed work and the cards must be rerun.
+
+GB10 data cards (Dec 6; 3 rounds, median with [min–max]; fixed-work stand-ins; Qwen3-8B
+Q4_K_M on CUDA; B = 1, 4, 8 decoding; `spin` pinned to big core cpu17). `stream` (15 cores,
+128 GB/s alone) slows decode 1.45–1.56x [1.31–1.69] and is itself slowed 1.79–2.00x
+[1.73–2.22]. `pandas` and `pandas-small` are slowed 1.86–2.26x [1.70–2.64] while decode stays
+within 5%. `spin` stays near 1.0x except a reproducible 1.10x at B=4 (unexplained; not core
+type, since all big cores run it at the same speed). Noise: the `sleep` control moves decode
+0.98–1.05x, with a ~2% upward bias at B=1, and the B=8 decode baseline swings about ±10%
+between cells, so at B=8 only `stream` clears the noise. `stream`'s own slowdown falls with B
+(2.00 -> 1.92 -> 1.79x), consistent with decode reading the weights about 41 times/s at B=1
+(~200 GB/s) but about 22 times/s at B=8; the `pandas` trend with B flips between rounds.
+The Dec 4 single round is kept as `cards_dec4_single.csv`.
 - [x] Map trace calls to suite tools (`TOOLMIX` in `agentsched/replay.py`); work-matched:
-      a call of recorded duration D runs round(D / d0) calibrated repetitions
+      a call of recorded duration D runs the k units of fixed work whose calibrated alone
+      time s0 + k*u is closest to D (`toolsuite.Cost`); calls under s0 + u/2 become sleeps
+- [x] Fixed-work stand-ins with fine units (Dec 2): `spin` 10 ms, `stream` 3.3 ms,
+      `pandas-small` 0.33 s per unit on M5 Pro, all units in one process. Before, every
+      call ran at least one 5 s (spin, stream) or 2.6 s (pandas) run, so a 0.08 s trace call
+      replayed as 5 s, and spin/stream never stretched under contention
 - [ ] Real-program tools (`grep`, `compile`, `build`, `test`) need `toolsuite setup`, which
       clones llama.cpp and more-itertools into `data/workspace/` (not yet run)
 

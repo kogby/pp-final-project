@@ -8,6 +8,7 @@ indirectly by the slowdown of a co-running probe (see experiments/interference.p
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import time
 from dataclasses import asdict, dataclass
@@ -35,6 +36,9 @@ def host() -> str:
     if platform.system() == "Darwin":
         chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"],
                               capture_output=True, text=True).stdout.strip()
+    elif shutil.which("nvidia-smi"):   # e.g. "NVIDIA GB10"
+        chip = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                              capture_output=True, text=True).stdout.strip().split("\n")[0]
     return (chip or platform.node()).replace(" ", "-")
 
 

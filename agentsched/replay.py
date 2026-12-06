@@ -3,11 +3,16 @@
 N agents share one llama-server. Each agent replays recorded TraceLab requests:
 for every step it prefills the step's new tokens, decodes exactly the recorded
 output tokens, then runs the tool work mapped from the recorded tool call.
-A Policy decides when decode chunks and tools may start.
+A Policy decides when decode chunks and tools may start. A SlotPool decides
+which agents keep their KV cache in one of the server's S slots; with fewer
+slots than agents, an idle agent's KV is dropped or saved to SSD (see SlotPool).
 
-Tools are matched by *work*, not time: a call of recorded duration D runs a
-calibrated tool round(D / d0) times, so contention stretches it. Waits that
-contention cannot slow (web, human, subagent) are plain sleeps.
+Tools are matched by *work*, not time: a call of recorded duration D runs the k
+units of fixed work whose calibrated alone time s0 + k*u is closest to D, so
+contention stretches it (toolsuite.Cost). A call shorter than s0 + u/2 cannot be
+represented by the tool and is replayed as a sleep of D; in TraceLab 60% of shell
+steps last under 2 s but they hold under 1% of shell time. Waits that contention
+cannot slow (web, human, subagent) are plain sleeps.
 """
 
 from __future__ import annotations
@@ -19,9 +24,9 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
-from agentsched.llm import Client
+from agentsched.llm import SLOT_DIR, Client
 from agentsched.tools import category
-from agentsched.toolsuite import TOOLS
+from agentsched.toolsuite import TOOLS, Cost
 
 # ---------------------------------------------------------------- workload
 
@@ -31,13 +36,16 @@ class Step:
     new_tokens: int
     out_tokens: int
     tool: str | None        # suite tool name, or "sleep"
-    reps: int = 0           # tool repetitions (or sleep seconds * 1000 for "sleep")
+    reps: int = 0           # tool work units (or sleep seconds * 1000 for "sleep")
+    cat: str = ""           # trace tool category ("shell", "web", "human", ...)
+    dur_s: float = 0.0      # recorded duration after caps; known only to the oracle
 
 
 @dataclass
 class Request:
     rid: int
     steps: list[Step]
+    gap_s: float = 0.0      # human think time before the session's next request
 
 
 @dataclass
@@ -50,20 +58,26 @@ class Shape:
     max_out: int = 512           # cap on tokens decoded per step
     max_tool_s: float = 30.0     # cap on one recorded tool duration
     time_scale: float = 1.0      # multiply recorded tool durations
+    max_human_s: float = 0.0     # replay human waits (as sleeps) up to this; 0 = drop them
+    max_gap_s: float = 0.0       # replay gaps between a session's requests up to this
 
 
-# Which suite tool stands for each trace category. "sleep" = pure wait.
+# Which suite tool stands for each trace category. "sleep" = pure wait. The synthetic
+# mix uses the 8M-row pandas job: 0.33 s units fit short calls better than 1.1 s
+# units, and N agents running it at once need 0.85 GB each instead of 2.4 GB.
 TOOLMIX = {
-    "synthetic": {"shell": ["spin", "stream", "pandas"], "read": ["spin"], "edit": ["sleep"]},
+    "synthetic": {"shell": ["spin", "stream", "pandas-small"], "read": ["spin"],
+                  "edit": ["sleep"]},
     "real": {"shell": ["compile", "test", "pandas", "build"], "read": ["grep"], "edit": ["sleep"]},
 }
 
 
-def build_requests(steps: pd.DataFrame, request_ids, tool_s: dict[str, float],
+def build_requests(steps: pd.DataFrame, request_ids, tool_s: dict[str, Cost],
                    shape: Shape, mix: str = "synthetic", seed: int = 0) -> list[Request]:
-    """Turn trace requests into replayable scripts. tool_s: calibrated alone time per tool."""
+    """Turn trace requests into replayable scripts. tool_s: each tool's calibrated Cost."""
     rng = random.Random(seed)
     table = TOOLMIX[mix]
+    gaps = request_gaps(steps) if shape.max_gap_s > 0 else {}
     out = []
     for rid in request_ids:
         rows = steps[steps.request_id == rid]
@@ -71,20 +85,39 @@ def build_requests(steps: pd.DataFrame, request_ids, tool_s: dict[str, float],
         for r in rows.itertuples():
             new = min(int(r.new_tokens or 0), shape.max_new)
             outt = max(1, min(int(r.output_tokens or 1), shape.max_out))
-            tool, reps = None, 0
-            if not r.is_last and r.T_s > 0 and not r.human_wait:
+            tool, reps, cat, d = None, 0, "", 0.0
+            if not r.is_last and r.T_s > 0 and r.human_wait and shape.max_human_s > 0:
+                cat = "human"
+                d = min(r.T_s, shape.max_human_s) * shape.time_scale
+                tool, reps = "sleep", int(d * 1000)
+            elif not r.is_last and r.T_s > 0 and not r.human_wait:
                 tools = r.tools if hasattr(r.tools, "__len__") else []
                 cat = category(tools[0]) if len(tools) else "shell"
                 d = min(r.T_s, shape.max_tool_s) * shape.time_scale
                 choices = table.get(cat, ["sleep"])
                 tool = rng.choice(choices)
+                if tool != "sleep":
+                    c = tool_s[tool]
+                    reps = c.units(d)
+                    if reps >= 1:
+                        d = c.wall(reps)
+                    else:
+                        tool = "sleep"      # shorter than the tool can be: a plain wait
                 if tool == "sleep":
                     reps = int(d * 1000)
-                else:
-                    reps = max(1, round(d / tool_s[tool]))
-            script.append(Step(new, outt, tool, reps))
-        out.append(Request(int(rid), script))
+            script.append(Step(new, outt, tool, reps, cat, d))
+        gap = min(gaps.get(int(rid), 0.0), shape.max_gap_s) * shape.time_scale
+        out.append(Request(int(rid), script, gap))
     return out
+
+
+def request_gaps(steps: pd.DataFrame) -> dict[int, float]:
+    """Seconds from a request's last output to the next request's first input, same session."""
+    first = steps.groupby("request_id").agg(session=("session_id", "first"), t_in=("t_in", "min"),
+                                            t_out=("t_out", "max")).sort_index()
+    nxt_same = first.session.eq(first.session.shift(-1))
+    gap = (first.t_in.shift(-1) - first.t_out).dt.total_seconds().clip(lower=0)
+    return gap.where(nxt_same, 0.0).fillna(0.0).to_dict()
 
 
 def sample_requests(steps: pd.DataFrame, n: int, seed: int = 0, min_tools: int = 1,
@@ -152,6 +185,177 @@ class Stagger(Policy):
 
 POLICIES = {"naive": Policy, "stagger": Stagger}
 
+# ---------------------------------------------------------------- KV residency
+
+# Tool categories by how long the agent usually stays away (TraceLab p50/p90,
+# results/workload/tool_categories.csv). read/edit/plan return in well under 2 s
+# at p90, so offloading them only thrashes; web/subagent/human have p50 >= 7 s.
+NEVER_OFFLOAD = {"read", "edit", "plan"}
+OFFLOAD_NOW = {"web", "subagent", "human"}
+
+
+class SlotPool:
+    """N agents share S server slots; an agent holds a slot for each LLM step.
+
+    The mode decides what happens when an agent needs a slot and none is free:
+      resident  never evict: an agent keeps its slot until its last request ends
+                (with S < N this is an admission limit of S agents)
+      drop      evict the least recently used idle agent; it re-prefills on return
+      lru       like drop, but save the victim's KV to SSD and restore it on
+                return. This is Hibana's reactive policy.
+      tool      evict only agents expected to stay away: in a web/subagent/human
+                wait at once, in shell or other tools after tau seconds (ski
+                rental); never in read/edit/plan. Save to SSD, restore on return.
+      oracle    knows each tool's duration: evicts agents with >= tau left, the
+                longest first, and prefetches their KV back before the tool ends.
+
+    Slot actions run on the server's main loop, so a save or restore stalls every
+    agent's decode for its duration; that cost is part of what is measured.
+    """
+    MODES = ("resident", "drop", "lru", "tool", "oracle")
+
+    def __init__(self, client: Client, n_slots: int, mode: str, log: Log,
+                 tau_s: float = 2.0, prefetch_lead_s: float = 1.0):
+        assert mode in self.MODES, mode
+        self.c, self.mode, self.log = client, mode, log
+        self.tau, self.lead = tau_s, prefetch_lead_s
+        self.free = list(range(n_slots))[::-1]
+        self.slot_of: dict[int, int] = {}       # agent -> slot holding its KV
+        self.saved: set[int] = set()            # agents whose KV is on SSD
+        self.busy: set[int] = set()             # agents in an LLM step (slot pinned)
+        self.idle: dict[int, tuple[float, str, float]] = {}   # agent -> (since, cat, dur_s)
+        self.last_use: dict[int, float] = {}
+        self.io = asyncio.Lock()                # one residency change at a time
+        self.changed = asyncio.Event()
+        self.waiting = 0                        # agents blocked in acquire
+        self.timers: list[asyncio.TimerHandle | asyncio.Task] = []
+
+    # -- hooks called by Agent
+
+    async def acquire(self, a: int, rid: int, step: int) -> int:
+        """Return a slot holding a's KV, evicting and restoring as needed."""
+        self.idle.pop(a, None)
+        w0 = self.log.now()
+        self.waiting += 1
+        try:
+            while a not in self.slot_of:
+                async with self.io:
+                    if a in self.slot_of:
+                        break
+                    slot = self.free.pop() if self.free else None
+                    if slot is None and (v := self._victim(a)) is not None:
+                        slot = await self._evict(v)
+                    if slot is not None:
+                        await self._load(a, slot, "restore")
+                        break
+                    self.changed.clear()
+                await self.changed.wait()
+        finally:
+            self.waiting -= 1
+        self.busy.add(a)
+        if self.log.now() - w0 > 1e-3:
+            self.log.add(agent=a, rid=rid, step=step, kind="slot_wait", t0=w0, t1=self.log.now())
+        return self.slot_of[a]
+
+    def release(self, a: int) -> None:
+        """LLM step done; the agent's slot may now be taken from it."""
+        self.busy.discard(a)
+        self.last_use[a] = self.log.now()
+        self._poke()
+
+    def away(self, a: int, cat: str, dur_s: float) -> None:
+        """The agent starts a tool or human wait of category cat."""
+        self.idle[a] = (self.log.now(), cat, dur_s)
+        loop = asyncio.get_running_loop()
+        if self.mode == "tool" and cat not in NEVER_OFFLOAD and cat not in OFFLOAD_NOW:
+            self.timers.append(loop.call_later(self.tau, self._poke))
+        if self.mode == "oracle" and dur_s >= self.tau:
+            self.timers.append(loop.create_task(self._prefetch(a, dur_s - self.lead)))
+        self._poke()
+
+    def leave(self, a: int) -> None:
+        """The agent has no more requests; free its slot and file."""
+        if a in self.slot_of:
+            self.free.append(self.slot_of.pop(a))
+        self.saved.discard(a)
+        (SLOT_DIR / self._file(a)).unlink(missing_ok=True)
+        self.idle.pop(a, None)
+        self.busy.discard(a)
+        self._poke()
+
+    def close(self) -> None:
+        for t in self.timers:
+            t.cancel()
+
+    # -- internals
+
+    def _poke(self) -> None:
+        self.changed.set()
+
+    def _file(self, a: int) -> str:
+        return f"agent{a}.bin"
+
+    def _remaining(self, a: int) -> float:
+        since, cat, dur = self.idle[a]
+        el = self.log.now() - since
+        if self.mode == "oracle":
+            return dur - el
+        if cat in OFFLOAD_NOW:
+            return float("inf")
+        if cat in NEVER_OFFLOAD:
+            return 0.0
+        return el      # heavy tail: expected remaining grows with time already waited
+
+    def _victim(self, requester: int, min_left: float | None = None) -> int | None:
+        idle = [a for a in self.slot_of if a not in self.busy and a != requester]
+        if self.mode == "resident" or not idle:
+            return None
+        if self.mode in ("drop", "lru"):
+            return min(idle, key=lambda a: self.last_use.get(a, 0.0))
+        known = [a for a in idle if a in self.idle]
+        ok = [a for a in known if self._remaining(a) >= (self.tau if min_left is None else min_left)]
+        return max(ok, key=self._remaining) if ok else None
+
+    async def _evict(self, v: int) -> int:
+        slot = self.slot_of.pop(v)
+        t0 = self.log.now()
+        if self.mode == "drop":
+            self.log.add(agent=v, rid=-1, step=-1, kind="drop", t0=t0, t1=t0)
+            return slot
+        r = await self.c.slot_save(slot, self._file(v))
+        self.saved.add(v)
+        self.log.add(agent=v, rid=-1, step=-1, kind="save", t0=t0, t1=self.log.now(),
+                     n_tokens=r["n_tokens"], bytes=r["bytes"], server_ms=r["ms"])
+        return slot
+
+    async def _load(self, a: int, slot: int, kind: str) -> None:
+        self.slot_of[a] = slot
+        if a not in self.saved:
+            return      # fresh or dropped: the next completion prefills everything
+        t0 = self.log.now()
+        r = await self.c.slot_restore(slot, self._file(a))
+        self.saved.discard(a)
+        # The KV is back in the slot; drop the file and its page-cache copy.
+        (SLOT_DIR / self._file(a)).unlink(missing_ok=True)
+        self.log.add(agent=a, rid=-1, step=-1, kind=kind, t0=t0, t1=self.log.now(),
+                     n_tokens=r["n_tokens"], bytes=r["bytes"], server_ms=r["ms"])
+
+    async def _prefetch(self, a: int, after_s: float) -> None:
+        """Bring a's KV back shortly before its tool ends. Agents already blocked in
+        acquire go first; otherwise take a free slot, or swap with an idle agent that
+        will stay away longer than tau after a returns."""
+        await asyncio.sleep(max(0.0, after_s))
+        async with self.io:
+            if a not in self.saved or a not in self.idle or self.waiting:
+                return
+            slot = self.free.pop() if self.free else None
+            if slot is None:
+                v = self._victim(a, min_left=self._remaining(a) + self.tau)
+                if v is None:
+                    return
+                slot = await self._evict(v)
+            await self._load(a, slot, "prefetch")
+
 # ---------------------------------------------------------------- runtime
 
 
@@ -175,8 +379,14 @@ async def run_tool(tool: str, reps: int) -> None:
         await asyncio.sleep(reps / 1000)
         return
     t = TOOLS[tool]
-    for _ in range(reps):
-        p = await asyncio.create_subprocess_exec(*map(str, t.argv), cwd=t.cwd,
+    # A scalable tool does all its units in one process; a fixed program runs reps times.
+    for argv in [t.cmd(reps)] if t.n else [t.cmd()] * reps:
+        if t.reset:
+            r = await asyncio.create_subprocess_exec(*t.reset, cwd=t.cwd,
+                                                     stdout=asyncio.subprocess.DEVNULL,
+                                                     stderr=asyncio.subprocess.DEVNULL)
+            await r.wait()
+        p = await asyncio.create_subprocess_exec(*argv, cwd=t.cwd,
                                                  stdout=asyncio.subprocess.DEVNULL,
                                                  stderr=asyncio.subprocess.DEVNULL)
         await p.wait()
@@ -184,9 +394,9 @@ async def run_tool(tool: str, reps: int) -> None:
 
 class Agent:
     def __init__(self, aid: int, client: Client, policy: Policy, log: Log, shape: Shape,
-                 chunk: int | None):
+                 chunk: int | None, pool: SlotPool):
         self.aid, self.c, self.pol, self.log, self.shape = aid, client, policy, log, shape
-        self.chunk = chunk
+        self.chunk, self.pool = chunk, pool
         self.ctx: list[int] = []
         self.rng = random.Random(aid)
 
@@ -201,6 +411,13 @@ class Agent:
             self.log.add(agent=self.aid, rid=rid, step=i, kind="compact", t0=self.log.now(),
                          t1=self.log.now())
         self.ctx += new
+        slot = await self.pool.acquire(self.aid, rid, i)
+        try:
+            await self._decode(rid, i, step, slot)
+        finally:
+            self.pool.release(self.aid)
+
+    async def _decode(self, rid: int, i: int, step: Step, slot: int) -> None:
         left, first = step.out_tokens, True
         while left > 0:
             n = left if self.chunk is None else min(self.chunk, left)
@@ -209,7 +426,7 @@ class Agent:
             t0 = self.log.now()
             if t0 - w0 > 1e-3:
                 self.log.add(agent=self.aid, rid=rid, step=i, kind="wait", t0=w0, t1=t0)
-            r = await self.c.complete(self.ctx, n, slot=self.aid)
+            r = await self.c.complete(self.ctx, n, slot=slot)
             self.log.add(agent=self.aid, rid=rid, step=i, kind="prefill" if first else "decode",
                          t0=t0, t1=self.log.now(), n_prefill=r["n_prefill"],
                          n_decode=r["n_decode"], prefill_ms=r["prefill_ms"],
@@ -227,33 +444,50 @@ class Agent:
         if t0 - w0 > 1e-3:
             self.log.add(agent=self.aid, rid=rid, step=i, kind="wait", t0=w0, t1=t0)
         self.pol.tool_start(self.aid, tool)
+        self.pool.away(self.aid, step.cat or "shell", step.dur_s)
         try:
             await run_tool(tool, step.reps)
         finally:
             self.pol.tool_end(self.aid, tool)
-        self.log.add(agent=self.aid, rid=rid, step=i, kind="tool", tool=tool,
+        self.log.add(agent=self.aid, rid=rid, step=i, kind="tool", tool=tool, cat=step.cat,
                      reps=step.reps, t0=t0, t1=self.log.now())
 
     async def run(self, requests: list[Request]) -> None:
-        for req in requests:
-            t0 = self.log.now()
-            for i, s in enumerate(req.steps):
-                await self.llm_step(req.rid, i, s)
-                if s.tool:
-                    await self.tool_step(req.rid, i, s)
-            self.log.add(agent=self.aid, rid=req.rid, step=-1, kind="request", t0=t0,
-                         t1=self.log.now())
+        try:
+            for req in requests:
+                t0 = self.log.now()
+                for i, s in enumerate(req.steps):
+                    await self.llm_step(req.rid, i, s)
+                    if s.tool:
+                        await self.tool_step(req.rid, i, s)
+                self.log.add(agent=self.aid, rid=req.rid, step=-1, kind="request", t0=t0,
+                             t1=self.log.now(), ctx=len(self.ctx))
+                if req.gap_s > 0 and req is not requests[-1]:
+                    g0 = self.log.now()
+                    self.pool.away(self.aid, "human", req.gap_s)
+                    await asyncio.sleep(req.gap_s)
+                    self.log.add(agent=self.aid, rid=req.rid, step=-1, kind="gap", t0=g0,
+                                 t1=self.log.now())
+        finally:
+            self.pool.leave(self.aid)
 
 
 async def replay(url: str, per_agent: list[list[Request]], policy: Policy, shape: Shape,
-                 chunk: int | None = 32) -> pd.DataFrame:
-    """Run one agent per entry of per_agent; returns the event log."""
+                 chunk: int | None = 32, n_slots: int | None = None,
+                 offload: str = "resident", tau_s: float = 2.0) -> pd.DataFrame:
+    """Run one agent per entry of per_agent; returns the event log.
+
+    n_slots: server slots (default one per agent). offload: SlotPool mode used when
+    agents outnumber slots; the server needs --slot-save-path for lru/tool/oracle.
+    """
     log = Log()
     client = Client(url)
-    agents = [Agent(a, client, policy, log, shape, chunk) for a in range(len(per_agent))]
+    pool = SlotPool(client, n_slots or len(per_agent), offload, log, tau_s)
+    agents = [Agent(a, client, policy, log, shape, chunk, pool) for a in range(len(per_agent))]
     try:
         await asyncio.gather(*(ag.run(reqs) for ag, reqs in zip(agents, per_agent)))
     finally:
+        pool.close()
         await client.close()
     return log.df()
 
@@ -272,6 +506,14 @@ def summarize(log: pd.DataFrame) -> dict:
     act = req.t1 - req.t0
     makespan = log.t1.max()
     llm = log[log.kind.isin(["prefill", "decode"])]
+
+    def total(kind: str) -> float:
+        d = log[log.kind == kind]
+        return float((d.t1 - d.t0).sum()) if len(d) else 0.0
+
+    def count(kind: str) -> int:
+        return int((log.kind == kind).sum())
+
     return {
         "agents": log.agent.nunique(),
         "requests": len(req),
@@ -280,6 +522,13 @@ def summarize(log: pd.DataFrame) -> dict:
         "active_p50_s": act.median(),
         "active_p95_s": act.quantile(0.95),
         "decode_tps": llm.n_decode.sum() / (llm.decode_ms.sum() / 1000) if len(llm) else 0,
-        "tool_s": (log[log.kind == "tool"].eval("t1 - t0")).sum(),
-        "wait_s": (log[log.kind == "wait"].eval("t1 - t0")).sum(),
+        "prefill_tokens": int(llm.n_prefill.sum()) if len(llm) else 0,
+        "prefill_s": float(llm.prefill_ms.sum() / 1000) if len(llm) else 0.0,
+        "tool_s": total("tool"),
+        "wait_s": total("wait"),
+        "slot_wait_s": total("slot_wait"),
+        "n_save": count("save"), "save_s": total("save"),
+        "n_restore": count("restore"), "restore_s": total("restore"),
+        "n_prefetch": count("prefetch"), "prefetch_s": total("prefetch"),
+        "n_drop": count("drop"),
     }

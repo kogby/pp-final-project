@@ -6,6 +6,15 @@ Every agent a replays the same request list at every N and policy, so runs are
 comparable. "Ideal" comes from one Solo pass over all agents' requests: each
 request's isolated active time, with throughput N x solo throughput.
 Writes results/scaling/<host>/{summary.csv, log_<policy>_N<n>.csv}.
+
+Oversubscription (E3): fix the KV budget at S slots and run N > S agents under
+each offload mode (agentsched.replay.SlotPool), e.g.
+
+    uv run experiments/scaling.py --ctx 32768 --slots 2 --n 2 3 4 6 \
+        --offload resident drop lru tool oracle --human-cap 120 --gap-cap 120 --tag e3
+
+Logs are then named log_<policy>_<offload>_S<s>_N<n>.csv. With N <= S every mode
+behaves like resident, so only resident runs.
 """
 
 from __future__ import annotations
@@ -13,26 +22,16 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import statistics
 from dataclasses import asdict
 
 import pandas as pd
 
-from agentsched.llm import server
-from agentsched.profile import host, profile
-from agentsched.replay import POLICIES, TOOLMIX, Policy, Shape, build_requests, replay, \
-    sample_requests, summarize, tokens_match
-from agentsched.toolsuite import TOOLS
+from agentsched.llm import SLOT_DIR, server
+from agentsched.profile import host
+from agentsched.replay import POLICIES, TOOLMIX, Policy, Shape, SlotPool, build_requests, \
+    replay, sample_requests, summarize, tokens_match
+from agentsched.toolsuite import calibrate
 from agentsched.traces import ROOT, load_steps
-
-
-def calibrate(names: set[str], reps: int = 3) -> dict[str, float]:
-    out = {}
-    for n in sorted(names - {"sleep"}):
-        t = TOOLS[n]
-        out[n] = statistics.median(profile(t.argv, cwd=t.cwd).wall_s for _ in range(reps))
-        print(f"calibrated {n}: {out[n]:.2f}s", flush=True)
-    return out
 
 
 def main() -> None:
@@ -48,13 +47,23 @@ def main() -> None:
     ap.add_argument("--max-steps", type=int, default=12)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--no-ideal", action="store_true")
+    ap.add_argument("--slots", type=int, default=None,
+                    help="KV budget in slots (default: one per agent, no offloading)")
+    ap.add_argument("--offload", nargs="+", default=["resident"], choices=SlotPool.MODES)
+    ap.add_argument("--tau", type=float, default=2.0, help="offload threshold, seconds")
+    ap.add_argument("--human-cap", type=float, default=0.0,
+                    help="replay human waits up to this many seconds (0 = drop them)")
+    ap.add_argument("--gap-cap", type=float, default=0.0,
+                    help="replay gaps between a session's requests up to this many seconds")
+    ap.add_argument("--cache-ram", type=int, default=0, help="llama-server RAM prompt cache, MiB")
     ap.add_argument("--tag", default="", help="suffix for the output directory")
     a = ap.parse_args()
 
     out = ROOT / "results/scaling" / (host() + (f"-{a.tag}" if a.tag else ""))
     out.mkdir(parents=True, exist_ok=True)
     shape = Shape(ctx_cap=a.ctx, max_tool_s=a.max_tool_s, max_out=a.max_out,
-                  max_new=min(2048, a.ctx // 4), system_tokens=min(2048, a.ctx // 4))
+                  max_new=min(2048, a.ctx // 4), system_tokens=min(2048, a.ctx // 4),
+                  max_human_s=a.human_cap, max_gap_s=a.gap_cap)
     nmax = max(a.n)
 
     steps = load_steps()
@@ -64,12 +73,12 @@ def main() -> None:
     reqs = build_requests(steps, rids, tool_s, shape, a.mix, a.seed)
     per_agent = [reqs[i * a.reqs:(i + 1) * a.reqs] for i in range(nmax)]
     (out / "config.json").write_text(json.dumps(
-        {"args": vars(a), "shape": asdict(shape), "tool_s": tool_s, "request_ids": rids}, indent=1))
+        {"args": vars(a), "shape": asdict(shape), "tool_s": {k: asdict(v) for k, v in tool_s.items()}, "request_ids": rids}, indent=1))
 
     rows = []
     solo_log = None
     if not a.no_ideal:
-        with server(1, a.ctx, log=out / "server_solo.log") as url:
+        with server(1, a.ctx, log=out / "server_solo.log", cache_ram=a.cache_ram) as url:
             # One agent runs every request back to back: isolated per-request times.
             log = asyncio.run(replay(url, [reqs], Policy(), shape, a.chunk))
         log.to_csv(out / "log_solo.csv", index=False)
@@ -82,16 +91,23 @@ def main() -> None:
                          "active_p50_s": act.median(), "active_p95_s": act.quantile(0.95)})
 
     for n in a.n:
+        slots = min(a.slots or n, n)
+        modes = a.offload if slots < n else ["resident"]
         for p in a.policies:
-            with server(n, a.ctx, log=out / f"server_{p}_N{n}.log") as url:
-                log = asyncio.run(replay(url, per_agent[:n], POLICIES[p](), shape, a.chunk))
-            log.to_csv(out / f"log_{p}_N{n}.csv", index=False)
-            s = {"policy": p, **summarize(log)}
-            if solo_log is not None:
-                s["tokens_match_solo"] = tokens_match(solo_log, log)
-            print(s, flush=True)
-            rows.append(s)
-            pd.DataFrame(rows).to_csv(out / "summary.csv", index=False)
+            for mode in modes:
+                name = f"{p}_N{n}" if a.slots is None else f"{p}_{mode}_S{slots}_N{n}"
+                save_path = SLOT_DIR if mode in ("lru", "tool", "oracle") else None
+                with server(slots, a.ctx, log=out / f"server_{name}.log", cache_ram=a.cache_ram,
+                            slot_save_path=save_path) as url:
+                    log = asyncio.run(replay(url, per_agent[:n], POLICIES[p](), shape, a.chunk,
+                                             n_slots=slots, offload=mode, tau_s=a.tau))
+                log.to_csv(out / f"log_{name}.csv", index=False)
+                s = {"policy": p, "offload": mode, "slots": slots, **summarize(log)}
+                if solo_log is not None:
+                    s["tokens_match_solo"] = tokens_match(solo_log, log)
+                print(s, flush=True)
+                rows.append(s)
+                pd.DataFrame(rows).to_csv(out / "summary.csv", index=False)
 
     df = pd.DataFrame(rows)
     df.to_csv(out / "summary.csv", index=False)

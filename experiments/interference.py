@@ -1,18 +1,25 @@
 """Tool data cards: two-way interference between each tool and batched decode.
 
-    uv run experiments/interference.py --tools sleep spin stream pandas --batch 1 4
+    uv run experiments/interference.py --tools sleep spin stream pandas --batch 1 4 \
+        --rounds 3 --pin spin=17
 
 For each decode batch size B, B "hog" agents decode continuously on llama-server.
 We record the decode rate with no tool, then run each tool and record
   tool_slowdown   = tool wall under decode / tool wall alone
   decode_slowdown = decode tok/s alone / decode tok/s while the tool runs
-Writes results/interference/<host>/cards.csv and a figure.
+Rounds are the outer loop (round, then batch, then tool), so drift spreads across
+rounds. --pin TOOL=CPU runs that tool under `taskset -c CPU` (Linux only), so on
+big.LITTLE chips like GB10 its alone and under-decode runs use the same core type.
+Writes results/interference/<host>/cards.csv (one row per round and cell),
+cards_summary.csv (median, min, max per tool and batch) and a figure.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import platform
+import shutil
 import statistics
 import time
 
@@ -27,6 +34,23 @@ from agentsched.traces import ROOT
 
 CTX = 2048      # per-hog context
 CHUNK = 16      # tokens per request, so rate samples are fine-grained
+
+
+def parse_pins(specs: list[str]) -> dict[str, int]:
+    """["spin=17"] -> {"spin": 17}."""
+    pins = {}
+    for s in specs:
+        name, _, cpu = s.partition("=")
+        if name not in TOOLS or not cpu.isdigit():
+            raise ValueError(f"--pin wants TOOL=CPU with a known tool, got {s!r}")
+        pins[name] = int(cpu)
+    return pins
+
+
+def argv(name: str, pins: dict[str, int]) -> list[str]:
+    """The tool's command, under taskset if it is pinned to a CPU."""
+    cmd = TOOLS[name].cmd()
+    return ["taskset", "-c", str(pins[name]), *cmd] if name in pins else cmd
 
 
 class Hogs:
@@ -74,7 +98,8 @@ class Hogs:
         await self.c.close()
 
 
-async def measure(url: str, b: int, tools: list[str], warm: float, base: float) -> list[dict]:
+async def measure(url: str, b: int, tools: list[str], warm: float, base: float,
+                  pins: dict[str, int]) -> list[dict]:
     hogs = Hogs(url, b)
     task = asyncio.create_task(hogs.run())
     await hogs.warmed()
@@ -85,16 +110,16 @@ async def measure(url: str, b: int, tools: list[str], warm: float, base: float) 
         # Paired in time: tool alone, decode alone, tool + decode. Drift
         # (thermal throttling on fanless laptops) then cancels in the ratios.
         await hogs.pause()
-        alone = await asyncio.to_thread(profile, t.argv, t.cwd)
+        alone = await asyncio.to_thread(profile, argv(name, pins), t.cwd)
         hogs.go.set()
         await asyncio.sleep(1)
         b0 = time.perf_counter()
         await asyncio.sleep(base)
         r_alone = hogs.rate(b0, time.perf_counter())
         t0 = time.perf_counter()
-        p = await asyncio.to_thread(profile, t.argv, t.cwd)
+        p = await asyncio.to_thread(profile, argv(name, pins), t.cwd)
         t1 = time.perf_counter()
-        rows.append({"tool": name, "batch": b, "tool_wall_s": p.wall_s,
+        rows.append({"tool": name, "batch": b, "pin": pins.get(name, ""), "tool_wall_s": p.wall_s,
                      "tool_wall_paired_alone_s": alone.wall_s,
                      "decode_tps_alone": r_alone, "decode_tps_with_tool": hogs.rate(t0, t1)})
         print(rows[-1], flush=True)
@@ -103,20 +128,38 @@ async def measure(url: str, b: int, tools: list[str], warm: float, base: float) 
     return rows
 
 
-def figure(cards: pd.DataFrame, path) -> None:
+def summarize(cards: pd.DataFrame) -> pd.DataFrame:
+    """Median, min and max of both slowdowns per (tool, batch) across rounds."""
+    agg = {f"{c}_{f}": (c, f) for c in ("tool_slowdown", "decode_slowdown")
+           for f in ("median", "min", "max")}
+    return (cards.groupby(["tool", "batch"], sort=False)
+            .agg(rounds=("round", "size"), decode_tps_alone_median=("decode_tps_alone", "median"),
+                 **agg)
+            .reset_index())
+
+
+def figure(summary: pd.DataFrame, path) -> None:
+    """Median per (tool, batch); with several rounds, bars span min to max."""
+    rounds = summary.rounds.max()
     fig, ax = plt.subplots(figsize=(5, 3.6))
-    for (b, d), c in zip(cards.groupby("batch"), SERIES):
-        ax.scatter(d.tool_slowdown, d.decode_slowdown, s=40, color=c, label=f"B={b} decoding",
+    for (b, d), c in zip(summary.groupby("batch"), SERIES):
+        x, y = d.tool_slowdown_median, d.decode_slowdown_median
+        if rounds > 1:
+            ax.errorbar(x, y, xerr=[x - d.tool_slowdown_min, d.tool_slowdown_max - x],
+                        yerr=[y - d.decode_slowdown_min, d.decode_slowdown_max - y],
+                        fmt="none", ecolor=c, elinewidth=1, capsize=2, alpha=0.6, zorder=2)
+        ax.scatter(x, y, s=40, color=c, label=f"B={b} decoding",
                    edgecolor="white", linewidth=1.5, zorder=3)
         for r in d.itertuples():
-            ax.annotate(r.tool, (r.tool_slowdown, r.decode_slowdown), xytext=(5, 3),
+            ax.annotate(r.tool, (r.tool_slowdown_median, r.decode_slowdown_median), xytext=(5, 3),
                         textcoords="offset points", fontsize=8)
     ax.axhline(1, color="#c3c2b7", lw=1)
     ax.axvline(1, color="#c3c2b7", lw=1)
     ax.set_xlabel("tool slowdown under decode (x)")
     ax.set_ylabel("decode slowdown under tool (x)")
     ax.set_title("Interference is two-way and asymmetric")
-    ax.legend()
+    ax.legend(title=f"median, bars min-max of {rounds} rounds" if rounds > 1 else None,
+              title_fontsize=8)
     save(fig, path)
 
 
@@ -127,7 +170,16 @@ def main() -> None:
     ap.add_argument("--reps", type=int, default=3, help="alone runs per tool")
     ap.add_argument("--warm", type=float, default=3)
     ap.add_argument("--base", type=float, default=6, help="seconds of decode-only baseline")
+    ap.add_argument("--rounds", type=int, default=1, help="repeats of every (batch, tool) cell")
+    ap.add_argument("--pin", action="append", default=[], metavar="TOOL=CPU",
+                    help="run TOOL under taskset -c CPU (Linux; repeatable)")
     a = ap.parse_args()
+    try:
+        pins = parse_pins(a.pin)
+    except ValueError as e:
+        ap.error(str(e))
+    if pins and (platform.system() != "Linux" or shutil.which("taskset") is None):
+        ap.error("--pin needs Linux taskset")
 
     out = ROOT / "results/interference" / host()
     out.mkdir(parents=True, exist_ok=True)
@@ -135,16 +187,19 @@ def main() -> None:
     alone = {}
     for name in a.tools:
         t = TOOLS[name]
-        ps = [profile(t.argv, cwd=t.cwd) for _ in range(a.reps)]
+        ps = [profile(argv(name, pins), cwd=t.cwd) for _ in range(a.reps)]
         alone[name] = {"tool_wall_alone_s": statistics.median(p.wall_s for p in ps),
                        "cores": statistics.median(p.cores for p in ps),
                        "peak_rss_mb": max(p.peak_rss_mb for p in ps)}
-        print(name, alone[name], flush=True)
+        print(name, [round(p.wall_s, 3) for p in ps], alone[name], flush=True)
 
     rows = []
-    for b in a.batch:
-        with server(b, CTX + 4096, log=out / f"server_B{b}.log") as url:
-            rows += asyncio.run(measure(url, b, a.tools, a.warm, a.base))
+    for r in range(a.rounds):
+        for b in a.batch:
+            print(f"== round {r} B={b}", flush=True)
+            with server(b, CTX + 4096, log=out / f"server_B{b}_r{r}.log") as url:
+                rows += [{"round": r, **row}
+                         for row in asyncio.run(measure(url, b, a.tools, a.warm, a.base, pins))]
 
     cards = pd.DataFrame(rows)
     cards = cards.join(pd.DataFrame(alone).T, on="tool")
@@ -152,7 +207,10 @@ def main() -> None:
     cards["decode_slowdown"] = cards.decode_tps_alone / cards.decode_tps_with_tool
     cards.to_csv(out / "cards.csv", index=False, float_format="%.3f")
     print(cards.round(2).to_string(index=False))
-    figure(cards, out / "cards.png")
+    summary = summarize(cards)
+    summary.to_csv(out / "cards_summary.csv", index=False, float_format="%.3f")
+    print(summary.round(2).to_string(index=False))
+    figure(summary, out / "cards.png")
 
 
 if __name__ == "__main__":

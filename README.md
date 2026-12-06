@@ -29,10 +29,16 @@ uv run experiments/workload.py                      # trace workload model + hea
 caffeinate -i uv run experiments/llm_rates.py       # prefill/decode/batched rates
 caffeinate -i uv run experiments/interference.py    # tool data cards
 caffeinate -i uv run experiments/scaling.py --n 1 2 4 8   # Solo/Naive/Stagger/Ideal sweep
+caffeinate -i uv run experiments/offload_bench.py      # KV save/restore vs re-prefill (E1)
+caffeinate -i uv run experiments/scaling.py --ctx 32768 --slots 2 --n 2 3 4 6 \
+    --policies naive --offload resident drop lru tool oracle --human-cap 120 --gap-cap 120
 uv run experiments/timeline.py results/scaling/<host>/log_naive_N4.csv
 uv run pytest -q tests
 ```
 
+Set `AGENTSCHED_MODEL=/path/to/model.gguf` if the weights are not in `data/models/`.
+On a GB10 (DGX Spark), set up with `scripts/gb10/setup.sh`; the offload measurement plan is in
+[GB10_HANDOFF.md](GB10_HANDOFF.md).
 Results are written per host (`results/<study>/<host>/`). On laptops, run plugged in under
 `caffeinate`, and let the machine cool between sweeps.
 
