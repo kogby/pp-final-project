@@ -5,7 +5,7 @@
 > [!NOTE]
 > **一句話**
 > 在 GB10 上用 llama.cpp 重播真實 coding agent 的 trace，比較五種 KV 處理方式（不換出、丟掉重算、三種搬到 SSD 的策略）。要回答的是：在什麼情境下 offload 划算、能快多少、代價多大。
-> 用你自己的 GB10 帳號：先照第 3 節裝環境（一個指令，大部分時間在下載模型），再照第 5 節跑。
+> 用你自己的 GB10 帳號：先照第 3 節裝環境，再照第 5 節跑實驗，最後照第 8 節畫圖，把結果和圖用 PR 送回來。
 
 ## 1. 要回答的問題
 
@@ -49,11 +49,26 @@
 ```bash
 git clone https://github.com/kogby/pp-final-project.git && cd pp-final-project
 git checkout gb10-offload            # 如果已經 merge 進 main，這步可以省略
-mkdir -p logs data/tracelab
-# 把 Kogby 私下給你的 steps.parquet 放到 data/tracelab/（trace 不放在公開 repo）
+mkdir -p logs
 setsid nohup bash scripts/gb10/setup.sh > logs/setup.log 2>&1 < /dev/null &
 tail -f logs/setup.log               # 最後出現 SETUP_DONE 就完成了
 ```
+
+trace 資料（`data/tracelab/steps.parquet`，14 MB）已經放在 repo 裡，clone 下來就有。
+
+> [!TIP]
+> **GB10 上已經有環境的話可以略過**
+> 如果你的帳號已經有 CUDA 版的 llama-server、Qwen3-8B Q4_K_M 模型，或裝好依賴的 Python，先設好下面的環境變數再跑 `setup.sh`，它就會跳過對應的步驟：
+>
+> ```bash
+> export LLAMA_BIN=/path/to/llama.cpp/build/bin          # 裡面要有 llama-server，跳過編譯
+> export AGENTSCHED_MODEL=/path/to/Qwen3-8B-Q4_K_M.gguf   # 跳過下載，只比對 sha256
+> export PY=/path/to/python                               # 跳過建 venv（Python 3.11–3.13）
+> ```
+>
+> 這幾行也要寫進 `~/.bashrc`，或在每次 `source scripts/gb10/env.sh` 之前先設好，`launch` 才找得到。
+> - `setup.sh` 會印出 llama-server 的版本。如果不是 commit cd959bae9（tag b12110），它會提醒你：slot 存檔和讀回的行為可能跟我們量的不一樣。最好用同一版。
+> - 模型的 sha256 對不上時，它也會警告。換了模型，結果就沒辦法跟我們的比較。
 
 `setup.sh` 會做五件事。中斷了可以直接重跑，已經完成的步驟會跳過：
 
@@ -61,7 +76,7 @@ tail -f logs/setup.log               # 最後出現 SETUP_DONE 就完成了
 2. 建 Python 環境：有 uv 就用 `uv sync`，沒有就用 `python3 -m venv` 加 pip。
 3. 編 stream kernel，並準備工具用的工作區。
 4. 下載模型（5 GB）。用的是 `scripts/gb10/download_model.py`：分塊、可以續傳、下載完會比對 sha256。ModelScope 是最快的來源，HF 當備援。
-5. 跑測試，並檢查 trace 檔在不在。
+5. 跑測試，並確認 trace 檔在。
 
 裝好之後，東西都在 repo 裡（`data/`、`logs/` 不會被 commit）：
 
@@ -69,11 +84,12 @@ tail -f logs/setup.log               # 最後出現 SETUP_DONE 就完成了
 |---|---|
 | `data/llama.cpp-cuda/build/bin/llama-server` | CUDA 版 llama-server |
 | `data/models/Qwen3-8B-Q4_K_M.gguf` | 模型，sha256 開頭 d98cdcbd。這是程式預設讀取的路徑 |
-| `data/tracelab/steps.parquet` | trace 的 step 表，跟 Kogby 拿 |
+| `data/tracelab/steps.parquet` | trace 的 step 表，repo 內附 |
 | `.venv/` | Python 環境 |
 | `scripts/gb10/env.sh` | 設定環境變數、共同參數 `$COMMON`，以及 `launch` 指令 |
 | `scripts/gb10/run_e3.sh` | 跑一組 E3：檢查 port 有沒有被佔用，跑之前和跑完各記一次機器負載 |
 | `scripts/gb10/tier1.sh` | 第 1 優先的三組，依序跑完 |
+| `experiments/e3_plots.py` | 畫圖（見第 8 節） |
 | `logs/` | 每次執行的 log |
 | `results/scaling/GB10_RUNLOG.md` | 每跑一次記一行（見第 6 節） |
 
@@ -106,7 +122,7 @@ tail -f logs/setup.log               # 最後出現 SETUP_DONE 就完成了
 
 - 32k 時 save + restore = 2.15 s，所以 **τ = 2 s**。重算比搬運貴 6.5 倍。
 - 64k 沒跑成：llama-server 會把每個 slot 的 context 壓在模型訓練時的 40,960 以內。要量的話得開 YaRN（`--rope-scaling yarn`），屬於選做。
-- **第 1 優先已經由 Kogby 在 12/7 06:22（GB10 時間）開跑。** 結果會 push 到 `results/scaling/NVIDIA-GB10-e3-tool{30,120,600}/`。
+- **第 1 優先已經由 Kogby 在 12/7 06:22（GB10 時間）開跑。** 跑完後，結果會 push 到這個 branch 的 `results/scaling/NVIDIA-GB10-e3-tool{30,120,600}/`。你 pull 下來，跟你自己跑的結果一起畫圖。
   - 跑一組要多久：（第一組跑完後補）
 - **你接手時：**
   - 如果跟 Kogby 用的是同一台 GB10，等他說第 1 優先跑完了再開始。
@@ -201,7 +217,7 @@ launch e3-tau4 --ctx 32768 --slots 2 --n 3 4 6 --max-tool-s 120 --human-cap 120 
    - `leftover slot files` 要是 0。
 2. 打開 `results/scaling/NVIDIA-GB10-<TAG>/summary.csv`，確認 `tokens_match_solo` 全部是 True。這代表每個 step decode 的 token 數跟 solo 一樣，replay 是正確的。
 3. 在 `results/scaling/GB10_RUNLOG.md` 記一行：日期時間、TAG、跑了多久、開跑前的 load、有沒有別人的 GPU process、備註（異常、中斷、重跑）。開跑前和跑完的 load 都印在 log 的 `== before` 和 `== after` 底下。
-4. 把 `results/scaling/NVIDIA-GB10-<TAG>/` 和 RUNLOG commit 到你的 branch，開 PR 回來。server log（`.log`）不會被 commit，這是正常的。
+4. 畫這一組的圖（第 8 節第 1 步），先確認數字合理，再跑下一組。
 
 ## 7. 怎麼讀結果
 
@@ -227,15 +243,61 @@ launch e3-tau4 --ctx 32768 --slots 2 --n 3 4 6 --max-tool-s 120 --human-cap 120 
 
 逐 step 的細節在 `log_naive_<模式>_S<s>_N<n>.csv`。每一列是一個事件（prefill、decode、tool、save、restore、slot_wait…），有開始和結束時間，可以畫成時間軸。
 
-## 8. 已知問題和要注意的地方
+## 8. 畫圖與交付（你負責）
+
+下面的 `$PY` 是你的 Python，`source scripts/gb10/env.sh` 之後就有。
+
+**第 1 步：每一組的圖。** 每跑完一組就畫：
+
+```bash
+$PY experiments/e3_plots.py results/scaling/NVIDIA-GB10-<TAG>
+```
+
+它會寫出 `results/scaling/NVIDIA-GB10-<TAG>/e3.png`，有三格：
+
+- 吞吐量對 N。
+- p95 request 時間對 N。
+- 最大 N 時，時間花在哪：prefill、KV 搬運、等 slot。
+
+如果有任何一組 `tokens_match_solo` 是 False，它會印出 WARNING。
+
+**第 2 步：情境比較圖。** 把同一個情境軸的幾組放在一起，畫各模式相對 resident 的加速倍數，每個 N 一格：
+
+```bash
+# 工具時間上限（第 1 優先）
+$PY experiments/e3_plots.py results/scaling/NVIDIA-GB10-e3-tool{30,120,600} \
+  --labels "30 s" "120 s" "600 s" --title "tool-time cap" --out results/scaling/gb10_toolcap.png
+# 等人多久（第 2 優先；120 s 那組就是 e3-tool120）
+$PY experiments/e3_plots.py results/scaling/NVIDIA-GB10-e3-{human30,tool120,human600} \
+  --labels "30 s" "120 s" "600 s" --title "human / gap cap" --out results/scaling/gb10_humancap.png
+# context 長度（第 3 優先）
+$PY experiments/e3_plots.py results/scaling/NVIDIA-GB10-e3-{ctx8k,tool120} \
+  --labels "8k" "32k" --title "context" --out results/scaling/gb10_ctx.png
+# τ（第 5 優先；τ=2 那組就是 e3-tool120）
+$PY experiments/e3_plots.py results/scaling/NVIDIA-GB10-e3-{tau1,tool120,tau4} \
+  --labels "1 s" "2 s" "4 s" --title "tau" --out results/scaling/gb10_tau.png
+```
+
+τ=1 和 τ=4 只跑了 tool 模式，所以腳本會借用 e3-tool120 的 resident 當基準，並印出 note。這兩組除了 τ 以外設定都一樣，所以可以這樣借。圖上其他模式只會出現在 τ=2 那組，這是正常的。第 4 優先（S=4）只有一組，看它自己的 `e3.png` 就好。
+
+腳本會把加速倍數的表格印出來，寫結論時可以直接引用。
+
+**交付：** 開一個 PR 到 `gb10-offload`，裡面放：
+
+1. 每一組的 `results/scaling/NVIDIA-GB10-<TAG>/`，包含 `summary.csv`、`log_*.csv`、`config.json` 和 `e3.png`。server log（`.log`）不會被 commit，這是正常的。
+2. 上面的比較圖：`results/scaling/gb10_*.png`。
+3. 更新好的 `results/scaling/GB10_RUNLOG.md`。
+4. 在 PR 說明裡，每張比較圖寫兩三句觀察，用第 7 節「主要的比較」那幾個角度來寫。例如：哪個情境 offload 最划算、tool 和 oracle 差多少、lru 有沒有比 resident 慢。也要寫哪些差距小於雜訊（約 10%），不能下結論。
+
+## 9. 已知問題和要注意的地方
 
 - **save 是寫進 page cache，不是真的寫到 SSD。** GB10 有 121 GB 記憶體，存的 slot 檔多半還在 page cache 裡，所以量到的 restore 是「熱讀」。冷讀需要 sudo 清 cache，這次不量。
 - **樣本小。** 每組只有 12 個 request（N 最大 6、每個 agent 2 個）。cap 的效果取決於這批 request 裡有沒有長的 call。抽到哪些 request 記在 `config.json` 的 `request_ids`。
 - **長 shell 時間裡混著等使用者批准的時間**（見第 2 節）。
 - **雜訊。** B=8 時，decode 的基準速度在不同次之間會差到 ±10%（從干擾卡看到的）。差距小於 10% 的結果不要下結論，最好重跑一次確認。
-- Qwen3-8B 原生的 context 是 40k。E1 量 64k 只是在測搬運成本，模型輸出的品質不重要。
+- Qwen3-8B 原生的 context 是 40k，所以 E1 沒有量 64k。
 
-## 9. 有問題找誰
+## 10. 有問題找誰
 
 - 程式碼、實驗設計：Kogby。
 - 設計決策的來龍去脈：Kogby 的設計筆記「Offload 實驗：設計決策與背景」，跟 Kogby 要一份。

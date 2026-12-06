@@ -18,7 +18,7 @@ snap() {
   free -g | head -2
 }
 snap before
-.venv/bin/python experiments/scaling.py --tag "$TAG" "$@" || echo "E3_FAILED $TAG"
+"$PY" experiments/scaling.py --tag "$TAG" "$@" || echo "E3_FAILED $TAG"
 snap after
 echo "leftover slot files: $(ls data/slots 2>/dev/null | wc -l)"
 echo "DONE $TAG"

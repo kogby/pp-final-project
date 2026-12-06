@@ -1,6 +1,7 @@
 """Download the Qwen3-8B Q4_K_M GGUF with resumable ranged requests, then check sha256.
 
     python3 scripts/gb10/download_model.py [OUT]    # default data/models/Qwen3-8B-Q4_K_M.gguf
+    python3 scripts/gb10/download_model.py --check PATH   # only verify an existing copy
 
 On a slow shared link (the GB10 we used gets 0.7-3.5 MB/s) one long curl is fragile, so
 the file is fetched in 32 MB chunks by 8 workers. An interrupted chunk resumes where it
@@ -52,7 +53,13 @@ def fetch(part: Path, a: int, e: int) -> None:
 
 
 def main() -> None:
-    out = Path(sys.argv[1] if len(sys.argv) > 1 else f"data/models/{NAME}")
+    args = [a for a in sys.argv[1:] if a != "--check"]
+    out = Path(args[0] if args else f"data/models/{NAME}")
+    if "--check" in sys.argv:
+        ok = out.exists() and out.stat().st_size == SIZE and sha256(out) == SHA256
+        print(f"{out}: " + ("same file as our runs (sha256 OK)" if ok else
+              "WARNING: not the Qwen3-8B Q4_K_M file we used; results will not be comparable"))
+        return
     out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists() and out.stat().st_size == SIZE and sha256(out) == SHA256:
         print(f"{out} already complete")

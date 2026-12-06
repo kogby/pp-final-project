@@ -4,7 +4,10 @@
 !docs/milestone.pdf
 .venv/
 __pycache__/
-data/
+data/*
+!data/tracelab/
+data/tracelab/*
+!data/tracelab/steps.parquet
 *.gguf
 results/**/*.log
 logs/
