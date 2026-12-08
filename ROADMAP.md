@@ -90,12 +90,53 @@ ten threads 91 GB/s. A single CPU tool can take most of the bandwidth decode nee
 - [ ] Compare against Naive, Stagger, Ideal. Targets: recover ≥50% of the Naive–Ideal gap in
       p95 active time at N≥8 on GB10; match Stagger p95 with ≥20% more throughput
 
+## Phase 7 — KV offload when N agents share S slots (Dec 2–8)
+
+- [x] `SlotPool` in `agentsched/replay.py`: modes resident (admission limit), drop
+      (evict and re-prefill), lru (Hibana-style save/restore), tool (evict by tool category,
+      shell after tau), oracle (knows tool durations, prefetches)
+- [x] E1 `experiments/offload_bench.py`, M5 Pro and GB10. GB10 at 32k: re-prefill 14.1 s
+      vs save 1.77 s + restore 0.38 s; a save or restore stalls every slot while it runs
+- [x] E3 on GB10, Dec 7–8: 32k, S=2, N = 2/3/4/6, 12 requests, one scenario axis at a time
+      (tool cap, human/gap cap, 8k context, tau), plus S=4 with N up to 12.
+      Results are in `results/scaling/NVIDIA-GB10-e3-*/`, with every row in
+      `GB10_E3_summary.csv`. Figures: `results/scaling/gb10_*_{makespan,p95}.png`
+      (`experiments/e3_plots.py`). Run log: `results/scaling/GB10_RUNLOG.md`
+
+GB10 E3 findings:
+
+- **Offload pays once N/S reaches 2.** With S=2, p95 request time improves 1.5–2x at N=4
+  and 1.7–2x at N=6. It reaches 3x when human waits are capped at 600 s.
+- **Longer idle time gives a larger gain.** For tool mode at N=6:
+  - tool cap 30 / 120 / 600 s gives 1.66 / 1.75 / 1.96x;
+  - human cap 30 / 120 / 600 s gives 1.39 / 1.75 / 3.04x.
+- **Makespan only moves at N/S = 3** (1.35–1.6x). Run alone, the six agents take 102–389 s,
+  so the longest agent sets the makespan at N ≤ 4.
+- **Moving KV beats recomputing it at long context with frequent evictions.**
+  - At S=4, N=12, drop improves p95 by 1.14x and tool by 1.95x.
+  - With the human cap at 30 s, drop gives no gain (0.98x).
+  - At 8k context, drop matches offload.
+- **The tool policy moves about 3x less data than LRU.** Its p95 is better where evictions
+  are frequent (S=4, N=12: 1.95 vs 1.59x; human cap 30 s: 1.39 vs 1.24x), and it stays
+  within a few percent of the oracle.
+- **Tau of 1, 2 or 4 s makes no difference.**
+- **Transfer stalls are small:** 4–84 s per run, under 10% of makespan.
+
+How much to trust these: each cell ran once. The three tau runs act as repeats of tool mode
+and agree within 1–5%, so differences under about 10% (for example tool vs lru vs oracle at
+S=2) are not conclusive. Twelve requests per run make p95 close to the slowest request.
+
 ## Stretch
 
 - [ ] Speculation in batch slack (canonicalized outcomes, isolated workspace copies)
 - [ ] Online policy sensing contention from decode latency
 
 ## Open questions
+
+- E3 counts the whole recorded shell time as tool work, but part of it is a human approving
+  the call (Codex reports execution time: long `exec_command` calls ran ~0 s and waited the
+  rest; Claude Code Bash cannot run past 600 s, yet 68% of its >60 s time is beyond that).
+  Splitting the two would move time from tool work to human wait.
 
 - Measurement hygiene on laptops: run under `caffeinate -i` (a smoke run was invalidated by
   sleep), plug in, close other apps, and let the machine cool between sweeps. The M4 Air

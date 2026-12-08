@@ -1,14 +1,17 @@
-"""Figures for the E3 offload sweep (plan in GB10_HANDOFF.md).
+"""Figures for the E3 offload sweep.
 
     uv run experiments/e3_plots.py results/scaling/NVIDIA-GB10-e3-tool30
     uv run experiments/e3_plots.py results/scaling/NVIDIA-GB10-e3-tool{30,120,600} \
-        --labels "30 s" "120 s" "600 s" --title "tool-time cap" --out results/scaling/gb10_toolcap.png
+        --labels "30 s" "120 s" "600 s" --title "tool-time cap" --out results/scaling/gb10_toolcap.png \
+        [--metric p95]
 
 For every run directory it writes <dir>/e3.png with three panels: throughput and p95
 request time against N for each offload mode (and Ideal, if the run has it), and where
 the overhead went at the largest N. With --out and several directories (one scenario
 each, run with the same max --n, --reqs and --seed), it also draws each mode's speedup
-over resident, one panel per N, so scenarios can be compared side by side.
+over resident (makespan, or p95 request time with --metric p95), one panel per N, so
+scenarios can be compared side by side. With few agents of uneven length, makespan is
+set by the longest agent; p95 shows the gain earlier.
 """
 
 from __future__ import annotations
@@ -23,6 +26,10 @@ from agentsched.plot import INK2, SERIES, plt, save
 
 MODES = ["resident", "drop", "lru", "tool", "oracle"]
 COLOR = dict(zip(MODES, SERIES))
+# --metric: summary column, and the figure title. Both are "lower is better" times, so
+# the gain over resident is resident / mode.
+METRICS = {"makespan": ("makespan_s", "Makespan speedup over keeping every agent resident"),
+           "p95": ("active_p95_s", "p95 request-time gain over keeping every agent resident")}
 
 
 def load(d: Path) -> pd.DataFrame:
@@ -72,11 +79,12 @@ def per_run(d: Path, s: pd.DataFrame, policy: str) -> None:
 
 
 def compare(frames: list[pd.DataFrame], labels: list[str], title: str, out: Path,
-            policy: str) -> None:
+            policy: str, metric: str = "makespan") -> None:
+    col, heading = METRICS[metric]
     # Baseline: resident makespan per (scenario, N). A scenario that ran without resident
     # (e.g. the tau runs, which only run tool) borrows another scenario's resident at the
     # same N; that is only fair when the two differ in nothing the resident run sees.
-    base = {(lab, n): g.makespan_s.iloc[0] for lab, s in zip(labels, frames)
+    base = {(lab, n): g[col].iloc[0] for lab, s in zip(labels, frames)
             for n, g in s[(s.policy == policy) & (s.offload == "resident")].groupby("agents")}
     rows = []
     for lab, s in zip(labels, frames):
@@ -92,7 +100,7 @@ def compare(frames: list[pd.DataFrame], labels: list[str], title: str, out: Path
                 ref = base[(other, n)]
             for r in g.itertuples():
                 if r.offload != "resident":
-                    rows.append({"label": lab, "N": n, "mode": r.offload, "speedup": ref / r.makespan_s})
+                    rows.append({"label": lab, "N": n, "mode": r.offload, "speedup": ref / getattr(r, col)})
     if not rows:
         print("nothing to compare (no N > S runs)")
         return
@@ -110,9 +118,9 @@ def compare(frames: list[pd.DataFrame], labels: list[str], title: str, out: Path
         ax.set_xticks(x, labels)
         ax.set_title(f"N={n}")
         ax.set_xlabel(title)
-    axes[0][0].set_ylabel("speedup over resident (x)")
+    axes[0][0].set_ylabel("gain over resident (x)")
     axes[0][0].legend(fontsize=8)
-    fig.suptitle("Makespan speedup over keeping every agent resident", fontsize=10, y=1.03)
+    fig.suptitle(heading, fontsize=10, y=1.03)
     save(fig, out)
     print(df.pivot_table(index=["N", "mode"], columns="label", values="speedup")[labels].round(2))
 
@@ -124,6 +132,8 @@ def main() -> None:
     ap.add_argument("--title", default="scenario", help="x-axis label of the comparison")
     ap.add_argument("--out", type=Path, help="write the comparison figure here")
     ap.add_argument("--policy", default="naive", help="scheduling policy to plot")
+    ap.add_argument("--metric", default="makespan", choices=list(METRICS),
+                    help="what the comparison figure compares against resident")
     a = ap.parse_args()
     labels = a.labels or [d.name for d in a.dirs]
     if len(labels) != len(a.dirs):
@@ -132,7 +142,7 @@ def main() -> None:
     for d, s in zip(a.dirs, frames):
         per_run(d, s, a.policy)
     if a.out:
-        compare(frames, labels, a.title, a.out, a.policy)
+        compare(frames, labels, a.title, a.out, a.policy, a.metric)
 
 
 if __name__ == "__main__":

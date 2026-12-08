@@ -1,5 +1,5 @@
 #!/bin/bash
-# Priority 1 of GB10_HANDOFF.md: tool-time cap x oversubscription, one run after another.
+# E3 tool-time cap sweep (30 / 120 / 600 s) x oversubscription, one run after another.
 #   setsid nohup scripts/gb10/tier1.sh > logs/tier1.log 2>&1 < /dev/null &
 source "$(dirname "$0")/env.sh"
 cd "$REPO" && mkdir -p logs
