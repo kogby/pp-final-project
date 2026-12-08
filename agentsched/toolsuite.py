@@ -65,6 +65,9 @@ def _tools() -> dict[str, Tool]:
         Tool("spin", "synthetic", (PY, "-c", SPIN, "{n}"), n=500),
         # all cores, 768 MiB: n triad passes (~3.3 ms each on M5 Pro, ~0.3 s to fault in)
         Tool("stream", "synthetic", (str(BIN / "stream"), str(NCPU), "256", "{n}"), n=1500),
+        # Same total work on fewer threads: a throttle knob for a bandwidth-heavy tool.
+        *[Tool(f"stream-{t}", "synthetic", (str(BIN / "stream"), str(t), "256", "{n}"), n=1500)
+          for t in (1, 2, 4)],
         Tool("grep", "read", ("rg", "-c", "--no-messages", "ggml_tensor|llama_", "."), LLAMA),
         Tool("compile", "shell", ("clang++", "-std=c++17", "-O2", *inc, "-c",
                                   "src/llama-model.cpp", "-o", "/dev/null"), LLAMA),

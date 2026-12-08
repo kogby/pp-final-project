@@ -1,0 +1,78 @@
+import asyncio
+
+import psutil
+import pytest
+
+from agentsched.replay import Foreground, run_tool
+
+
+def status(pid):
+    try:
+        return psutil.Process(pid).status()
+    except psutil.NoSuchProcess:
+        return "gone"
+
+
+def test_suspend_stops_background_tool_during_foreground_step():
+    async def go():
+        pol = Foreground(suspend=True)
+        procs = []
+
+        def on_proc(p):
+            procs.append(p)
+            pol.tool_proc(1, p)
+
+        pol.tool_start(1, "stream")          # background agent 1 runs a bandwidth-heavy tool
+        task = asyncio.create_task(run_tool("spin", 100_000, on_proc))   # long-running stand-in
+        while not procs:
+            await asyncio.sleep(0.01)
+        pid = procs[0].pid
+        await asyncio.sleep(0.2)
+        pol.llm_start(0)                     # foreground starts generating
+        await asyncio.sleep(0.2)
+        assert status(pid) == psutil.STATUS_STOPPED
+        pol.llm_end(0)
+        await asyncio.sleep(0.2)
+        assert status(pid) in (psutil.STATUS_RUNNING, psutil.STATUS_SLEEPING)
+        pol.llm_start(0)                     # stopped again, then cancelled: must not leak
+        await asyncio.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.2)
+        assert status(pid) in ("gone", psutil.STATUS_ZOMBIE)
+
+    asyncio.run(go())
+
+
+def test_gates_for_background_decode_and_tools():
+    async def go():
+        pol = Foreground(suspend=True, protect=True, prio=False)
+
+        async def blocked(coro) -> bool:
+            try:
+                await asyncio.wait_for(coro, 0.05)
+                return False
+            except asyncio.TimeoutError:
+                return True
+
+        assert not await blocked(pol.before_chunk(1))
+        pol.tool_start(0, "pandas")                     # fg runs a decode-sensitive tool
+        assert await blocked(pol.before_chunk(1))       # background decode waits
+        assert not await blocked(pol.before_chunk(0))   # the foreground never waits
+        pol.tool_end(0, "pandas")
+        assert not await blocked(pol.before_chunk(1))
+        pol.llm_start(0)
+        assert await blocked(pol.before_tool(1, "stream"))   # held while fg generates
+        assert not await blocked(pol.before_tool(1, "spin")) # CPU-only tools are not
+        assert not await blocked(pol.before_chunk(1))        # no prio: bg keeps decoding
+        pol.llm_end(0)
+        assert not await blocked(pol.before_tool(1, "stream"))
+
+        prio = Foreground(suspend=False, prio=True)
+        prio.llm_start(0)
+        assert await blocked(prio.before_chunk(1))
+        prio.llm_end(0)
+        assert not await blocked(prio.before_chunk(1))
+
+    asyncio.run(go())

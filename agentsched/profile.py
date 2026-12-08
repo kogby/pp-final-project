@@ -42,6 +42,27 @@ def host() -> str:
     return (chip or platform.node()).replace(" ", "-")
 
 
+def vm_counters() -> dict[str, int]:
+    """Cumulative paging counters: pages swapped/paged out and major faults (OS-specific)."""
+    import platform
+    out: dict[str, int] = {}
+    if platform.system() == "Darwin":
+        txt = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
+        for line in txt.splitlines():
+            k, _, v = line.partition(":")
+            if k.strip() in ("Pageouts", "Swapouts", "Swapins", "Compressions"):
+                out[k.strip().lower()] = int(v.strip().rstrip("."))
+    else:
+        try:
+            for line in open("/proc/vmstat"):
+                k, v = line.split()
+                if k in ("pswpout", "pswpin", "pgmajfault"):
+                    out[k] = int(v)
+        except OSError:
+            pass
+    return out
+
+
 def _tree(p: psutil.Process) -> list[psutil.Process]:
     try:
         return [p, *p.children(recursive=True)]

@@ -90,6 +90,40 @@ ten threads 91 GB/s. A single CPU tool can take most of the bandwidth decode nee
 - [ ] Compare against Naive, Stagger, Ideal. Targets: recover ≥50% of the Naive–Ideal gap in
       p95 active time at N≥8 on GB10; match Stagger p95 with ≥20% more throughput
 
+## Phase 7 — Where scheduling pays (Dec 8–)
+
+The throughput story alone leaves a scheduler little to do, for two reasons:
+
+1. **Workload.** Tool time is concentrated (`experiments/strata.py`): 58% of requests are
+   tool-free chats with 11% of active time, while the balanced and tool-bound strata (21% of
+   requests) hold 65% of active time, 96% of shell time and 92% of idle-KV time. The E3
+   sampler (tools >= 1, <= 12 steps) keeps only 16% of shell time. Sample by stratum or by
+   time (`scaling.py --where/--by-time/--synth`), and report every stratum with its weight.
+2. **Hardware.** Co-running a tool and decode progresses at 1/s_tool + 1/s_decode. That is
+   above 1 for every GB10 card (stream ~1.19, pandas ~1.45), so pausing either side loses
+   throughput; the simulator agrees (stagger worse than naive in every stratum, worst for
+   tool-bound mixes). Interference still costs as much as batching (naive 1.44x vs Ideal for
+   balanced mixes at N = 8), but time-shifting cannot recover it.
+
+Settings where a scheduler has real room:
+
+- [x] **Foreground + background agents** (weighted objective). One interactive agent, others
+      fill its gaps. Tool-aware actions from the cards: suspend background bandwidth-heavy
+      tools (SIGSTOP) while the foreground generates; hold background decode while the
+      foreground runs a decode-sensitive tool. Simulator, 3 background agents: foreground
+      latency 1.34x -> 1.16x keeping 89% of background work; strict priority gives 1.22x at
+      74%. On a discrete GPU the tool-aware actions would not exist. Code:
+      `replay.Foreground`, `experiments/foreground.py`.
+- [ ] Measure it on hardware (`experiments/foreground.py --bg 3 7`).
+- [ ] **Memory capacity** (`experiments/capacity.py`): k memory-heavy tools next to decode,
+      together vs one by one, with paging counters. Past the knee co-running should be below
+      1 and admission control (or offloading idle KV) should win. Strongest on 16–24 GB Macs.
+- [ ] **Rate control** (`stream-1/2/4` in the cards): if decode slowdown is concave in the
+      tool's bandwidth, throttling heavy tools beats both co-running and pausing.
+- [ ] Validate the simulator against replay logs before quoting its numbers.
+
+Simulator: `agentsched/sim.py`, `experiments/sim_policies.py {throughput,foreground}`.
+
 ## Stretch
 
 - [ ] Speculation in batch slack (canonicalized outcomes, isolated workspace copies)

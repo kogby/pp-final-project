@@ -18,7 +18,9 @@ cannot slow (web, human, subagent) are plain sleeps.
 from __future__ import annotations
 
 import asyncio
+import os
 import random
+import signal
 import time
 from dataclasses import dataclass, field
 
@@ -149,6 +151,15 @@ class Policy:
     def tool_end(self, agent: int, tool: str) -> None:
         self.running.pop(agent, None)
 
+    def llm_start(self, agent: int) -> None:
+        pass
+
+    def llm_end(self, agent: int) -> None:
+        pass
+
+    def tool_proc(self, agent: int, proc) -> None:
+        """A tool process (its own process group) has started for `agent`."""
+
 
 class Stagger(Policy):
     """Pause decoding while any non-sleep tool runs, up to max_wait_s per chunk."""
@@ -183,7 +194,109 @@ class Stagger(Policy):
             self.idle.set()
 
 
-POLICIES = {"naive": Policy, "stagger": Stagger}
+class Foreground(Policy):
+    """One interactive agent (agent 0) and background agents that fill its gaps.
+
+    Tool-aware actions, from the interference cards (unified memory only):
+      suspend   while the foreground generates, background tools that slow decode
+                (bandwidth-heavy, e.g. stream) are held: new ones wait to start and
+                running ones are stopped with SIGSTOP until the step ends
+      protect   while the foreground runs a tool that decode slows (e.g. pandas),
+                background agents do not decode
+    Priority action (any hardware):
+      prio      while the foreground generates, background agents leave the batch
+    """
+    name = "foreground"
+    SUSPEND = {"stream", "stream-1", "stream-2", "stream-4"}
+    PROTECT = {"pandas", "pandas-small"}
+
+    def __init__(self, suspend: bool = True, protect: bool = False, prio: bool = False,
+                 fg: int = 0):
+        super().__init__()
+        self.fg, self.suspend, self.protect, self.prio = fg, suspend, protect, prio
+        self.fg_llm = False
+        self.fg_tool: str | None = None
+        self.clear = asyncio.Event()        # set = background may decode
+        self.clear.set()
+        self.fg_quiet = asyncio.Event()     # set = foreground is not generating
+        self.fg_quiet.set()
+        self.procs: dict[int, object] = {}  # background agent -> running tool process
+        self.stopped: set[int] = set()
+
+    def _update(self) -> None:
+        block = (self.prio and self.fg_llm) or (self.protect and self.fg_tool in self.PROTECT)
+        self.clear.clear() if block else self.clear.set()
+
+    def _signal(self, a: int, sig) -> None:
+        p = self.procs.get(a)
+        if p is not None and p.returncode is None:
+            try:
+                os.killpg(p.pid, sig)
+            except ProcessLookupError:
+                pass
+
+    async def before_chunk(self, agent: int) -> None:
+        if agent != self.fg:
+            await self.clear.wait()
+
+    async def before_tool(self, agent: int, tool: str) -> None:
+        if agent != self.fg and self.suspend and tool in self.SUSPEND:
+            await self.fg_quiet.wait()
+
+    def llm_start(self, agent: int) -> None:
+        if agent != self.fg:
+            return
+        self.fg_llm = True
+        self.fg_quiet.clear()
+        if self.suspend:
+            for a, t in self.running.items():
+                if a != self.fg and t in self.SUSPEND and a not in self.stopped:
+                    self._signal(a, signal.SIGSTOP)
+                    self.stopped.add(a)
+        self._update()
+
+    def llm_end(self, agent: int) -> None:
+        if agent != self.fg:
+            return
+        self.fg_llm = False
+        self.fg_quiet.set()
+        for a in list(self.stopped):
+            self._signal(a, signal.SIGCONT)
+        self.stopped.clear()
+        self._update()
+
+    def tool_start(self, agent, tool):
+        super().tool_start(agent, tool)
+        if agent == self.fg:
+            self.fg_tool = tool
+            self._update()
+
+    def tool_end(self, agent, tool):
+        super().tool_end(agent, tool)
+        self.procs.pop(agent, None)
+        self.stopped.discard(agent)
+        if agent == self.fg:
+            self.fg_tool = None
+            self._update()
+
+    def tool_proc(self, agent, proc) -> None:
+        if agent != self.fg:
+            self.procs[agent] = proc
+
+
+def foreground(variant: str) -> Foreground:
+    """Named variants used by experiments/foreground.py."""
+    return {
+        "fg-suspend": lambda: Foreground(suspend=True),
+        "fg-protect": lambda: Foreground(suspend=True, protect=True),
+        "fg-prio": lambda: Foreground(suspend=False, prio=True),
+        "fg-all": lambda: Foreground(suspend=True, protect=True, prio=True),
+    }[variant]()
+
+
+POLICIES = {"naive": Policy, "stagger": Stagger, "fg-suspend": lambda: foreground("fg-suspend"),
+            "fg-protect": lambda: foreground("fg-protect"), "fg-prio": lambda: foreground("fg-prio"),
+            "fg-all": lambda: foreground("fg-all")}
 
 # ---------------------------------------------------------------- KV residency
 
@@ -374,7 +487,7 @@ class Log:
         return pd.DataFrame(self.rows)
 
 
-async def run_tool(tool: str, reps: int) -> None:
+async def run_tool(tool: str, reps: int, on_proc=None) -> None:
     if tool == "sleep":
         await asyncio.sleep(reps / 1000)
         return
@@ -388,8 +501,19 @@ async def run_tool(tool: str, reps: int) -> None:
             await r.wait()
         p = await asyncio.create_subprocess_exec(*argv, cwd=t.cwd,
                                                  stdout=asyncio.subprocess.DEVNULL,
-                                                 stderr=asyncio.subprocess.DEVNULL)
-        await p.wait()
+                                                 stderr=asyncio.subprocess.DEVNULL,
+                                                 start_new_session=True)
+        if on_proc:
+            on_proc(p)
+        try:
+            await p.wait()
+        except asyncio.CancelledError:
+            for sig in (signal.SIGCONT, signal.SIGKILL):   # it may be stopped
+                try:
+                    os.killpg(p.pid, sig)
+                except ProcessLookupError:
+                    pass
+            raise
 
 
 class Agent:
@@ -412,9 +536,11 @@ class Agent:
                          t1=self.log.now())
         self.ctx += new
         slot = await self.pool.acquire(self.aid, rid, i)
+        self.pol.llm_start(self.aid)
         try:
             await self._decode(rid, i, step, slot)
         finally:
+            self.pol.llm_end(self.aid)
             self.pool.release(self.aid)
 
     async def _decode(self, rid: int, i: int, step: Step, slot: int) -> None:
@@ -446,46 +572,66 @@ class Agent:
         self.pol.tool_start(self.aid, tool)
         self.pool.away(self.aid, step.cat or "shell", step.dur_s)
         try:
-            await run_tool(tool, step.reps)
+            await run_tool(tool, step.reps, lambda p: self.pol.tool_proc(self.aid, p))
         finally:
             self.pol.tool_end(self.aid, tool)
         self.log.add(agent=self.aid, rid=rid, step=i, kind="tool", tool=tool, cat=step.cat,
-                     reps=step.reps, t0=t0, t1=self.log.now())
+                     reps=step.reps, dur_s=step.dur_s, t0=t0, t1=self.log.now())
 
-    async def run(self, requests: list[Request]) -> None:
+    async def run(self, requests: list[Request], loop: bool = False) -> None:
+        """Replay the requests in order; with loop, start over until cancelled."""
         try:
-            for req in requests:
-                t0 = self.log.now()
-                for i, s in enumerate(req.steps):
-                    await self.llm_step(req.rid, i, s)
-                    if s.tool:
-                        await self.tool_step(req.rid, i, s)
-                self.log.add(agent=self.aid, rid=req.rid, step=-1, kind="request", t0=t0,
-                             t1=self.log.now(), ctx=len(self.ctx))
-                if req.gap_s > 0 and req is not requests[-1]:
-                    g0 = self.log.now()
-                    self.pool.away(self.aid, "human", req.gap_s)
-                    await asyncio.sleep(req.gap_s)
-                    self.log.add(agent=self.aid, rid=req.rid, step=-1, kind="gap", t0=g0,
-                                 t1=self.log.now())
+            while True:
+                await self._run_once(requests)
+                if not loop:
+                    break
         finally:
             self.pool.leave(self.aid)
+
+    async def _run_once(self, requests: list[Request]) -> None:
+        for req in requests:
+            t0 = self.log.now()
+            for i, s in enumerate(req.steps):
+                await self.llm_step(req.rid, i, s)
+                if s.tool:
+                    await self.tool_step(req.rid, i, s)
+            self.log.add(agent=self.aid, rid=req.rid, step=-1, kind="request", t0=t0,
+                         t1=self.log.now(), ctx=len(self.ctx))
+            if req.gap_s > 0 and req is not requests[-1]:
+                g0 = self.log.now()
+                self.pool.away(self.aid, "human", req.gap_s)
+                await asyncio.sleep(req.gap_s)
+                self.log.add(agent=self.aid, rid=req.rid, step=-1, kind="gap", t0=g0,
+                             t1=self.log.now())
 
 
 async def replay(url: str, per_agent: list[list[Request]], policy: Policy, shape: Shape,
                  chunk: int | None = 32, n_slots: int | None = None,
-                 offload: str = "resident", tau_s: float = 2.0) -> pd.DataFrame:
+                 offload: str = "resident", tau_s: float = 2.0,
+                 background: bool = False) -> pd.DataFrame:
     """Run one agent per entry of per_agent; returns the event log.
 
     n_slots: server slots (default one per agent). offload: SlotPool mode used when
     agents outnumber slots; the server needs --slot-save-path for lru/tool/oracle.
+    background: agent 0 is the foreground; the others repeat their requests until
+    it finishes and are then cancelled (unfinished steps are not logged).
     """
     log = Log()
     client = Client(url)
     pool = SlotPool(client, n_slots or len(per_agent), offload, log, tau_s)
     agents = [Agent(a, client, policy, log, shape, chunk, pool) for a in range(len(per_agent))]
     try:
-        await asyncio.gather(*(ag.run(reqs) for ag, reqs in zip(agents, per_agent)))
+        if background:
+            bg = [asyncio.create_task(ag.run(reqs, loop=True))
+                  for ag, reqs in zip(agents[1:], per_agent[1:])]
+            try:
+                await agents[0].run(per_agent[0])
+            finally:
+                for t in bg:
+                    t.cancel()
+                await asyncio.gather(*bg, return_exceptions=True)
+        else:
+            await asyncio.gather(*(ag.run(reqs) for ag, reqs in zip(agents, per_agent)))
     finally:
         pool.close()
         await client.close()
