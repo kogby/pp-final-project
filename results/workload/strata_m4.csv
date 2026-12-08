@@ -1,0 +1,5 @@
+stratum,requests,share_requests,share_active_time,share_llm_time,share_shell_time,share_wait_time,share_idle_kv,median_steps,median_active_s,median_tool_share,frac_long_idle,frac_long_ctx
+chat,23938,0.5770,0.1591,0.1950,0.0006,0.0000,0.0252,1.0000,53.6351,0.0000,0.0000,0.9225
+llm-bound,13198,0.3181,0.4935,0.5636,0.1790,0.1101,0.2262,8.0000,421.8090,0.0463,0.1905,0.9587
+balanced,4008,0.0966,0.3066,0.2306,0.6323,0.7600,0.5949,13.0000,700.3892,0.3129,0.8483,0.9256
+tool-bound,343,0.0083,0.0408,0.0109,0.1882,0.1299,0.1537,5.0000,772.3917,0.7823,0.9942,0.8717

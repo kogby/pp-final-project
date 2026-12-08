@@ -15,6 +15,12 @@ each offload mode (agentsched.replay.SlotPool), e.g.
 
 Logs are then named log_<policy>_<offload>_S<s>_N<n>.csv. With N <= S every mode
 behaves like resident, so only resident runs.
+
+Workload selection (agentsched.workloads): --where picks requests from a stratum
+(chat, llm-bound, balanced, tool-bound) or any query over request features, e.g.
+--where "tool_share > 0.3 and steps <= 20"; --by-time samples in proportion to active
+time; --synth bootstraps new requests from the matching steps, optionally rescaled to
+--tool-share. Without these flags the original sampler (tools >= 1, <= --max-steps) runs.
 """
 
 from __future__ import annotations
@@ -28,6 +34,7 @@ import pandas as pd
 
 from agentsched.llm import SLOT_DIR, server
 from agentsched.profile import host
+from agentsched import workloads
 from agentsched.replay import POLICIES, TOOLMIX, Policy, Shape, SlotPool, build_requests, \
     replay, sample_requests, summarize, tokens_match
 from agentsched.toolsuite import calibrate
@@ -57,6 +64,13 @@ def main() -> None:
                     help="replay gaps between a session's requests up to this many seconds")
     ap.add_argument("--cache-ram", type=int, default=0, help="llama-server RAM prompt cache, MiB")
     ap.add_argument("--tag", default="", help="suffix for the output directory")
+    ap.add_argument("--where", default=None, help="stratum name or query over request features")
+    ap.add_argument("--by-time", action="store_true", help="sample in proportion to active time")
+    ap.add_argument("--max-active-s", type=float, default=None,
+                    help="skip requests longer than this (seconds of LLM + tool time)")
+    ap.add_argument("--synth", action="store_true", help="bootstrap synthetic requests")
+    ap.add_argument("--tool-share", type=float, default=None,
+                    help="with --synth: rescale machine-tool time to this share of active time")
     a = ap.parse_args()
 
     out = ROOT / "results/scaling" / (host() + (f"-{a.tag}" if a.tag else ""))
@@ -67,7 +81,19 @@ def main() -> None:
     nmax = max(a.n)
 
     steps = load_steps()
-    rids = sample_requests(steps, nmax * a.reqs, seed=a.seed, max_steps=a.max_steps)
+    if a.where or a.by_time or a.synth or a.max_active_s:
+        feats = workloads.features(steps)
+        if a.synth:
+            syn = workloads.synthesize(steps, feats, nmax * a.reqs, a.where, a.seed,
+                                       tool_share=a.tool_share, max_steps=a.max_steps)
+            steps = pd.concat([steps, syn], ignore_index=True)
+            rids = sorted(syn.request_id.unique(), reverse=True)
+        else:
+            rids = workloads.sample(feats, nmax * a.reqs, a.where, a.seed, a.max_active_s,
+                                    a.by_time)
+    else:
+        rids = sample_requests(steps, nmax * a.reqs, seed=a.seed, max_steps=a.max_steps)
+    rids = [int(r) for r in rids]
     names = {t for v in TOOLMIX[a.mix].values() for t in v}
     tool_s = calibrate(names)
     reqs = build_requests(steps, rids, tool_s, shape, a.mix, a.seed)
