@@ -1,0 +1,6 @@
+policy,bg,fg_requests,fg_latency_mean_s,fg_latency_max_s,fg_span_s,bg_work_s,bg_work_per_s,bg_requests_done,fg_slowdown
+alone,0,2,62.931,69.481,135.879,0.000,0.000,0,1.000
+naive,3,2,219.521,241.458,449.051,535.346,1.192,5,3.488
+fg-suspend,3,2,219.572,239.850,449.163,535.346,1.192,5,3.489
+fg-protect,3,2,236.485,261.216,482.989,522.342,1.081,5,3.758
+fg-prio,3,2,150.926,165.364,311.870,289.889,0.930,1,2.398
