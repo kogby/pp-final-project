@@ -111,7 +111,12 @@ def main() -> None:
         depth = depth_sweep(a.model, depths, reps=2 if a.quick else 3).assign(host=tag, model=name)
         depth.to_csv(OUT / f"depth_{tag}.csv", index=False)
         print(depth.round(1).to_string(index=False))
-        rates_table(depth, name).assign(host=tag).to_csv(OUT / "rates.csv", index=False)
+        # rates.csv holds every host; replace only this host's rows.
+        rates = rates_table(depth, name).assign(host=tag)
+        if (OUT / "rates.csv").exists():
+            old = pd.read_csv(OUT / "rates.csv")
+            rates = pd.concat([old[old.host != tag], rates], ignore_index=True)
+        rates.to_csv(OUT / "rates.csv", index=False)
 
     if a.only == "depth":
         batched = pd.read_csv(OUT / f"batched_{tag}.csv")

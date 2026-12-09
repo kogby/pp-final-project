@@ -112,7 +112,9 @@ def load_llms(path: Path | None) -> list[LocalLLM]:
     if path is None or not path.exists():
         return []
     r = pd.read_csv(path)
-    return [LocalLLM(x.model, int(x.ctx), x.prefill_tps, x.decode_tps) for x in r.itertuples()]
+    host = r.host if "host" in r else [""] * len(r)
+    return [LocalLLM(f"{x.model} {h}".strip(), int(x.ctx), x.prefill_tps, x.decode_tps)
+            for x, h in zip(r.itertuples(), host)]
 
 
 def main() -> None:

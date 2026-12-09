@@ -16,3 +16,5 @@
 | 2026-12-08 14:16 | e3-s4 | 4 h 32 min | 1.40 | 無 | |
 | 2026-12-08 18:49 | e3-tau1 | 1 h 04 min | 1.83 | 無 | |
 | 2026-12-08 19:53 | e3-tau4 | 1 h 05 min | 1.14 | 無 | 每組的 tokens_match_solo 都是 True，slot 檔都有清乾淨 |
+| 2026-12-09 10:08 | 補編 llama-bench；LLM 速率掃描 | 9 min | 0.08 | 無 | Kogby |
+| 2026-12-09 10:17 | nsweep：N 1/2/4/8/12，naive / stagger / selective，8k | 3 h 11 min | 1.16 | 無 | 每組 tokens_match_solo 都是 True |
