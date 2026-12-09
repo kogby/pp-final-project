@@ -74,3 +74,21 @@ def test_interference_pins_and_summary():
     assert (s.rounds, s.tool_slowdown_median, s.tool_slowdown_min, s.tool_slowdown_max) == \
         (3, 1.0, 0.9, 1.2)
     assert s.decode_slowdown_max == 1.1 and s.decode_tps_alone_median == 110.0
+
+
+def test_selective_pauses_only_for_heavy_tools():
+    import asyncio
+
+    from agentsched.replay import POLICIES, Stagger
+
+    async def waits(pol, tool):
+        pol.tool_start(0, tool)
+        t0 = asyncio.get_running_loop().time()
+        await pol.before_chunk(1)
+        return asyncio.get_running_loop().time() - t0
+
+    sel = POLICIES["selective"]()
+    assert sel.name == "selective" and sel.heavy == {"stream"}
+    assert asyncio.run(waits(POLICIES["selective"](max_wait_s=0.05), "pandas-small")) < 0.02
+    assert asyncio.run(waits(POLICIES["selective"](max_wait_s=0.05), "stream")) >= 0.04
+    assert asyncio.run(waits(Stagger(max_wait_s=0.05), "pandas-small")) >= 0.04

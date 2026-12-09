@@ -204,6 +204,21 @@ class Stagger(Policy):
             self.idle.set()
 
 
+class Selective(Stagger):
+    """Stagger, but pause decoding only for tools whose data card shows they slow decode.
+
+    GB10 cards (results/interference/NVIDIA-GB10): the bandwidth hog `stream` slows decode
+    1.45-1.56x; spin, pandas and pandas-small stay within 5%. So decode keeps running
+    beside those, and pauses (up to max_wait_s per chunk) only while `stream` runs.
+    The real-program tools (compile, build, test) have no cards yet and count as light.
+    """
+    name = "selective"
+    HEAVY = frozenset({"stream"})
+
+    def __init__(self, max_wait_s: float = 2.0):
+        super().__init__(max_wait_s, heavy=set(self.HEAVY))
+
+
 HEAVY_TOOLS = {"spin", "stream", "stream-1", "stream-2", "stream-4", "pandas", "pandas-small"}
 
 
@@ -521,7 +536,8 @@ def gate(spec: str) -> Gate:
     return Gate(int(l), int(t))
 
 
-POLICIES = {"naive": Policy, "stagger": Stagger, "fg-suspend": lambda: foreground("fg-suspend"),
+POLICIES = {"naive": Policy, "stagger": Stagger, "selective": Selective,
+            "fg-suspend": lambda: foreground("fg-suspend"),
             "fg-protect": lambda: foreground("fg-protect"), "fg-prio": lambda: foreground("fg-prio"),
             "fg-all": lambda: foreground("fg-all"),
             "fg-lane": lambda: foreground("fg-lane"),

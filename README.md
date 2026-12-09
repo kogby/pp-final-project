@@ -37,8 +37,9 @@ uv run pytest -q tests
 ```
 
 Set `AGENTSCHED_MODEL=/path/to/model.gguf` if the weights are not in `data/models/`.
-On a GB10 (DGX Spark), set up with `scripts/gb10/setup.sh`; the offload measurement plan is in
-[GB10_HANDOFF.md](GB10_HANDOFF.md).
+On a GB10 (DGX Spark), set up with `scripts/gb10/setup.sh`, then `source scripts/gb10/env.sh`
+and start offload sweeps with `launch TAG [scaling.py args]`; plot them with
+`experiments/e3_plots.py`. GB10 results and findings are in ROADMAP Phase 7.
 Results are written per host (`results/<study>/<host>/`). On laptops, run plugged in under
 `caffeinate`, and let the machine cool between sweeps.
 
