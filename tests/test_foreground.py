@@ -106,3 +106,31 @@ def test_gate_limits_llm_and_heavy_tools():
         assert not await blocked(g.before_tool(3, "pandas"))
 
     asyncio.run(go())
+
+
+def test_lane_hold_pauses_background_tools_during_foreground_tool():
+    from agentsched.replay import HEAVY_TOOLS
+
+    async def go():
+        pol = Foreground(suspend=True, prio=True, tool_hold=True, hold=HEAVY_TOOLS,
+                         bg_chunk=8, bg_piece=256)
+        assert pol.chunk_size(0, 32) == 32 and pol.chunk_size(1, 32) == 8
+        assert pol.prefill_piece(0) == 0 and pol.prefill_piece(1) == 256
+        procs = []
+        pol.tool_start(1, "pandas-small")
+        task = asyncio.create_task(run_tool("spin", 100_000, lambda p: (procs.append(p),
+                                                                        pol.tool_proc(1, p))))
+        while not procs:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.2)
+        pol.tool_start(0, "spin")            # the foreground starts a heavy tool
+        await asyncio.sleep(0.2)
+        assert status(procs[0].pid) == psutil.STATUS_STOPPED
+        pol.tool_end(0, "spin")
+        await asyncio.sleep(0.2)
+        assert status(procs[0].pid) in (psutil.STATUS_RUNNING, psutil.STATUS_SLEEPING)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(go())
