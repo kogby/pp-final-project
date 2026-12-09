@@ -134,3 +134,37 @@ def test_lane_hold_pauses_background_tools_during_foreground_tool():
             await task
 
     asyncio.run(go())
+
+
+def test_protect_knob():
+    from agentsched.replay import HEAVY_TOOLS
+
+    async def blocked(coro) -> bool:
+        try:
+            await asyncio.wait_for(coro, 0.05)
+            return False
+        except asyncio.TimeoutError:
+            return True
+
+    async def go():
+        k1 = Foreground(suspend=False, protect=True, protect_set=HEAVY_TOOLS, protect_k=1)
+        k1.tool_start(0, "spin")
+        assert not await blocked(k1.before_chunk(1))        # first background agent admitted
+        assert not await blocked(k1.before_chunk(1))        # and keeps its place
+        assert await blocked(k1.before_chunk(2))            # second one waits
+        k1.llm_end(1)
+        await asyncio.sleep(0)
+        assert not await blocked(k1.before_chunk(2))
+        k1.tool_end(0, "spin")
+        assert not await blocked(k1.before_chunk(3))        # no protection: everyone runs
+
+        pf = Foreground(suspend=False, protect=True, protect_set=HEAVY_TOOLS,
+                        protect_phase="prefill")
+        pf.tool_start(0, "stream")
+        assert not await blocked(pf.before_chunk(1, "decode"))
+        assert await blocked(pf.before_chunk(1, "prefill"))
+        pf.tool_end(0, "stream")
+        await asyncio.sleep(0)
+        assert not await blocked(pf.before_chunk(1, "prefill"))
+
+    asyncio.run(go())

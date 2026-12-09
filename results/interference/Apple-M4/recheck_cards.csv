@@ -1,0 +1,5 @@
+round,tool,batch,pin,tool_wall_s,tool_wall_paired_alone_s,decode_tps_alone,decode_tps_with_tool,tool_wall_alone_s,cores,peak_rss_mb,tool_slowdown,decode_slowdown
+0,spin,1,,7.012,5.540,18.201,17.413,5.286,0.989,9.281,1.266,1.045
+0,pandas-small,1,,8.980,6.908,18.184,17.234,6.417,0.991,955.078,1.300,1.055
+1,spin,1,,8.527,6.499,18.163,18.077,5.286,0.989,9.281,1.312,1.005
+1,pandas-small,1,,10.442,7.171,18.224,16.333,6.417,0.991,955.078,1.456,1.116
