@@ -1,8 +1,11 @@
-"""Does GPU inference lower CPU clocks on this SoC? (macOS, needs `sudo -v` first)
+"""Does GPU inference lower CPU clocks on this SoC?
 
-    sudo -v && caffeinate -i uv run experiments/power_check.py
+    macOS:  sudo -v && caffeinate -i uv run experiments/power_check.py
+    Linux:  uv run experiments/power_check.py        (GB10; no root needed)
 
-Samples `powermetrics` (CPU cluster frequencies, CPU and GPU power) every 500 ms
+macOS samples `powermetrics` (CPU cluster frequencies, CPU and GPU power) every 500 ms;
+Linux samples cpufreq (max and mean over cores), the hottest thermal zone, and
+`nvidia-smi` GPU power and SM clock. Both run
 through five phases: idle, spin alone, decode alone, decode + spin, prefill + spin.
 If P-cluster frequency drops when the GPU is busy, tools slow down because the SoC
 shares one power and thermal budget, not only memory bandwidth.
@@ -12,8 +15,11 @@ Writes results/power_check/<host>/{samples.csv, phases.csv}.
 from __future__ import annotations
 
 import asyncio
+import glob
 import re
 import subprocess
+import sys
+import threading
 import time
 from datetime import datetime
 
@@ -51,6 +57,37 @@ def parse(text: str) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _num(x: str) -> float | None:
+    try:
+        return float(x)
+    except ValueError:
+        return None
+
+
+def linux_sampler(stop: threading.Event, rows: list) -> None:
+    """cpufreq, temperature and nvidia-smi every 500 ms (Linux)."""
+    freqs = glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq")
+    temps = glob.glob("/sys/class/thermal/thermal_zone*/temp")
+    while not stop.is_set():
+        row: dict = {"t": time.time()}
+        f = [int(open(x).read()) / 1000 for x in freqs]
+        if f:
+            row["cpu_mhz_max"], row["cpu_mhz_mean"] = max(f), sum(f) / len(f)
+        t = [int(open(x).read()) / 1000 for x in temps]
+        if t:
+            row["temp_c_max"] = max(t)
+        try:
+            q = subprocess.run(["nvidia-smi", "--query-gpu=power.draw,clocks.sm,utilization.gpu",
+                                "--format=csv,noheader,nounits"], capture_output=True,
+                               text=True, timeout=2).stdout.split("\n")[0].split(",")
+            if len(q) == 3:
+                row["gpu_w"], row["gpu_mhz"], row["gpu_util"] = (_num(v.strip()) for v in q)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        rows.append(row)
+        stop.wait(0.5)
+
+
 async def phase(name: str, url: str, units: int, mode: str, spin: bool, log: list) -> None:
     stop = asyncio.Event()
     bg = asyncio.create_task(load(url, mode, stop)) if mode != "none" else None
@@ -79,7 +116,8 @@ async def phases(url: str, units: int) -> list:
 
 
 def main() -> None:
-    if subprocess.run(["sudo", "-n", "true"]).returncode:
+    mac = sys.platform == "darwin"
+    if mac and subprocess.run(["sudo", "-n", "true"]).returncode:
         raise SystemExit("run `sudo -v` first: powermetrics needs root")
     out = ROOT / "results/power_check" / host()
     out.mkdir(parents=True, exist_ok=True)
@@ -87,16 +125,25 @@ def main() -> None:
     units = max(1, round(2.0 / cost["spin"].u))          # ~2 s spin runs
     raw = out / "powermetrics.txt"
     with server(1, 8192, log=out / "server.log") as url:
-        pm = subprocess.Popen(["sudo", "-n", "powermetrics", "-i", "500",
-                               "--samplers", "cpu_power,gpu_power"],
-                              stdout=open(raw, "w"), stderr=subprocess.DEVNULL)
+        if mac:
+            pm = subprocess.Popen(["sudo", "-n", "powermetrics", "-i", "500",
+                                   "--samplers", "cpu_power,gpu_power"],
+                                  stdout=open(raw, "w"), stderr=subprocess.DEVNULL)
+        else:
+            stop, rows = threading.Event(), []
+            th = threading.Thread(target=linux_sampler, args=(stop, rows), daemon=True)
+            th.start()
         try:
             time.sleep(1)
             log = asyncio.run(phases(url, units))
         finally:
-            subprocess.run(["sudo", "-n", "kill", str(pm.pid)])
-            pm.wait()
-    s = parse(raw.read_text())
+            if mac:
+                subprocess.run(["sudo", "-n", "kill", str(pm.pid)])
+                pm.wait()
+            else:
+                stop.set()
+                th.join()
+    s = parse(raw.read_text()) if mac else pd.DataFrame(rows)
     s.to_csv(out / "samples.csv", index=False)
     L = pd.DataFrame(log)
     rows = []

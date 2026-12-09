@@ -183,22 +183,38 @@ The throughput story alone leaves a scheduler little to do, for two reasons:
 
 Settings where a scheduler has real room:
 
-- [x] **Foreground + background agents** (weighted objective). One interactive agent, others
-      fill its gaps. Tool-aware actions from the cards: suspend background bandwidth-heavy
-      tools (SIGSTOP) while the foreground generates; hold background decode while the
-      foreground runs a decode-sensitive tool. Simulator, 3 background agents: foreground
-      latency 1.34x -> 1.16x keeping 89% of background work; strict priority gives 1.22x at
-      74%. On a discrete GPU the tool-aware actions would not exist. Code:
-      `replay.Foreground`, `experiments/foreground.py`.
-- [ ] Measure it on hardware (`experiments/foreground.py --bg 3 7`).
-- [ ] **Memory capacity** (`experiments/capacity.py`): k memory-heavy tools next to decode,
-      together vs one by one, with paging counters. Past the knee co-running should be below
-      1 and admission control (or offloading idle KV) should win. Strongest on 16–24 GB Macs.
-- [ ] **Rate control** (`stream-1/2/4` in the cards): if decode slowdown is concave in the
-      tool's bandwidth, throttling heavy tools beats both co-running and pausing.
-- [ ] Validate the simulator against replay logs before quoting its numbers.
+- [x] **Foreground + background agents on a shared SoC** (M4, Dec 8–9). One interactive agent
+      (agent 0, measured by latency vs alone) and 3 background agents that loop (measured by
+      work done). Paired runs, order rotated per round (`experiments/foreground.py`; combined
+      by `experiments/frontier.py` into `results/foreground/Apple-M4-frontier/`):
 
-Simulator: `agentsched/sim.py`, `experiments/sim_policies.py {throughput,foreground}`.
+| policy | fg slowdown | bg work vs naive |
+|---|---|---|
+| naive | 3.86x | 100% |
+| fg-lane-hold (LLM priority) | 1.84x | 88% |
+| fg-duty-50 / 25 (start-window cap) | 1.68x / 1.60x | 76% / 62% |
+| fg-busy-50 (measured busy cap) | 1.36x | 43% |
+| fg-protect-prefill | 1.28x | 40% |
+| fg-busy-25 | 1.23x | 21% |
+| fg-lane-protect (block all) | 1.18x | 16% |
+
+  - LLM priority alone halves the slowdown. The rest is background GPU work slowing the
+    foreground's CPU tools (`experiments/tool_vs_llm.py`: 2.3–2.5x under continuous decode,
+    not caused by server CPU threads).
+  - Cause: shared power budget. `experiments/power_check.py` shows P-core clocks falling
+    4.0 -> 3.4 -> 2.6 GHz as GPU power rises 0 -> 13 -> 17 W (decode, prefill); spin slows to
+    match. Prefill draws the most, so blocking only prefill keeps most of the protection.
+  - Capping the GPU's measured busy fraction moves smoothly along the curve; capping only
+    when work may start saturates at ~1.6x. Letting one background agent run (k1) loses
+    the protection entirely.
+  - Open: a policy above the curve. `fg-gang-*` (batch the throttled background decode)
+    is implemented but its M4 run was spoiled by a stuck BTLEServer; rerun it.
+- [ ] Same study on the GB10 (`scripts/gb10/fg.sh`, see `GB10_HANDOFF.md`). The GB10 cards
+      suggest the conflict there is memory bandwidth (pandas, stream), not clocks (spin).
+- [ ] Longer heat test: cool-start power_check shows 1.1–1.35x tool slowdown, long replays 2–2.5x.
+
+Removed: the fluid simulator (`agentsched/sim.py`, `experiments/sim_policies.py`) is
+superseded by hardware runs, and `experiments/capacity.py` was never run.
 
 ## Stretch
 

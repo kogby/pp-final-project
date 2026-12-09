@@ -1,12 +1,12 @@
 policy,runs,fg_slowdown_median,bg_work_vs_naive_median
-naive,9,3.856,1.000
+naive,9,3.856,1.0
 fg-protect-k1,3,1.922,0.786
-fg-lane-hold,9,1.845,0.880
+fg-lane-hold,9,1.845,0.88
 fg-duty-50,3,1.678,0.757
 fg-duty-25,3,1.595,0.615
 fg-duty-10,3,1.581,0.615
 fg-busy-50,3,1.358,0.428
 fg-protect-prefill,9,1.285,0.402
 fg-busy-25,3,1.231,0.206
-fg-busy-10,3,1.190,0.189
-fg-lane-protect,3,1.180,0.159
+fg-busy-10,3,1.19,0.189
+fg-lane-protect,3,1.18,0.159

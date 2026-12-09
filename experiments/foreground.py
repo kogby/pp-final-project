@@ -1,6 +1,6 @@
 """One interactive agent plus background agents: how much background work is free?
 
-    caffeinate -i uv run experiments/foreground.py --bg 3 --policies naive fg-suspend fg-protect fg-prio
+    caffeinate -i uv run experiments/foreground.py --bg 3 --policies naive fg-lane-hold fg-busy-25
 
 A developer waits on one foreground agent while background agents (subagents, CI
 fixers, batch refactors) use the machine. Throughput favors running everything at
@@ -73,7 +73,8 @@ def figure(d: pd.DataFrame, path) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bg", type=int, nargs="+", default=[3])
-    ap.add_argument("--policies", nargs="+", default=["naive", "fg-suspend", "fg-protect", "fg-prio"])
+    ap.add_argument("--policies", nargs="+", default=["naive", "fg-lane-hold", "fg-protect-prefill", "fg-busy-50", "fg-busy-25",
+                             "fg-lane-protect"])
     ap.add_argument("--fg-reqs", type=int, default=3)
     ap.add_argument("--fg-where", default="stratum == 'balanced' and steps <= 15")
     ap.add_argument("--bg-where", default="stratum in ['balanced', 'tool-bound'] and steps <= 15")

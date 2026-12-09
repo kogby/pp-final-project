@@ -442,46 +442,36 @@ class Foreground(Policy):
 
 
 def foreground(variant: str) -> Foreground:
-    """Named variants used by experiments/foreground.py."""
+    """Named variants used by experiments/foreground.py. All give the foreground an
+    exclusive LLM lane (prio, 8-token background decode chunks, 256-token prefill pieces)
+    and differ in how they treat background LLM work while the foreground runs a heavy tool.
+    """
+    lane = dict(prio=True, bg_chunk=8, bg_piece=256)
+    hold = dict(lane, suspend=True, tool_hold=True, hold=HEAVY_TOOLS)
+    prot = dict(hold, protect=True, protect_set=HEAVY_TOOLS)
     return {
-        "fg-suspend": lambda: Foreground(suspend=True),
-        "fg-protect": lambda: Foreground(suspend=True, protect=True),
-        "fg-prio": lambda: Foreground(suspend=False, prio=True),
-        "fg-all": lambda: Foreground(suspend=True, protect=True, prio=True),
-        # exclusive LLM lane: prio plus fast-yielding background chunks and prefills
-        "fg-lane": lambda: Foreground(suspend=False, prio=True, bg_chunk=8, bg_piece=256),
-        # fg-lane plus no background LLM work while the foreground runs a heavy tool
-        "fg-lane-protect": lambda: Foreground(suspend=False, prio=True, protect=True,
-                                              protect_set=HEAVY_TOOLS, bg_chunk=8, bg_piece=256),
-        # knob between fg-lane-hold and fg-lane-protect
-        "fg-protect-k1": lambda: Foreground(suspend=True, prio=True, tool_hold=True,
-                                            hold=HEAVY_TOOLS, protect=True,
-                                            protect_set=HEAVY_TOOLS, protect_k=1,
-                                            bg_chunk=8, bg_piece=256),
-        "fg-protect-prefill": lambda: Foreground(suspend=True, prio=True, tool_hold=True,
-                                                 hold=HEAVY_TOOLS, protect=True,
-                                                 protect_set=HEAVY_TOOLS, protect_phase="prefill",
-                                                 bg_chunk=8, bg_piece=256),
-        **{f"fg-duty-{int(d * 100)}": (lambda d=d: Foreground(
-            suspend=True, prio=True, tool_hold=True, hold=HEAVY_TOOLS, protect=True,
-            protect_set=HEAVY_TOOLS, protect_duty=d, bg_chunk=8, bg_piece=256))
+        # LLM priority only: background LLM work continues during foreground tools
+        "fg-lane-hold": lambda: Foreground(**hold),
+        # no background LLM work during foreground heavy tools
+        "fg-lane-protect": lambda: Foreground(**dict(lane, suspend=False, protect=True,
+                                                     protect_set=HEAVY_TOOLS)),
+        # block only background prefill (the most power-hungry phase)
+        "fg-protect-prefill": lambda: Foreground(**prot, protect_phase="prefill"),
+        # ablation: let k=1 background agent keep running
+        "fg-protect-k1": lambda: Foreground(**prot, protect_k=1),
+        # cap the GPU's busy fraction: by start window (duty) or by measured time (busy)
+        **{f"fg-duty-{int(d * 100)}": (lambda d=d: Foreground(**prot, protect_duty=d))
            for d in (0.1, 0.25, 0.5)},
-        **{f"fg-busy-{int(b * 100)}": (lambda b=b: Foreground(
-            suspend=True, prio=True, tool_hold=True, hold=HEAVY_TOOLS, protect=True,
-            protect_set=HEAVY_TOOLS, protect_busy=b, bg_chunk=8, bg_piece=256))
+        **{f"fg-busy-{int(b * 100)}": (lambda b=b: Foreground(**prot, protect_busy=b))
            for b in (0.1, 0.25, 0.5)},
-        # ganged bursts; "-free" never pauses background CPU tools
-        **{f"fg-gang-{int(b * 100)}{'-free' if free else ''}": (lambda b=b, free=free: Foreground(
-            suspend=not free, prio=True, tool_hold=not free, hold=HEAVY_TOOLS, protect=True,
-            protect_set=HEAVY_TOOLS, protect_busy=b, gang_s=0.15, bg_chunk=8, bg_piece=256))
-           for b in (0.25, 0.5) for free in (False, True)},
-        "fg-busy-25-free": lambda: Foreground(
-            suspend=False, prio=True, protect=True, protect_set=HEAVY_TOOLS,
-            protect_busy=0.25, bg_chunk=8, bg_piece=256),
-        # fg-lane plus holding background heavy tools while the foreground is busy
-        "fg-lane-hold": lambda: Foreground(suspend=True, prio=True, tool_hold=True,
-                                           hold=HEAVY_TOOLS, bg_chunk=8, bg_piece=256),
+        # busy cap with ganged bursts, so background decode batches (not yet measured)
+        **{f"fg-gang-{int(b * 100)}": (lambda b=b: Foreground(**prot, protect_busy=b, gang_s=0.15))
+           for b in (0.25, 0.5)},
     }[variant]()
+
+FG_VARIANTS = ["fg-lane-hold", "fg-lane-protect", "fg-protect-prefill", "fg-protect-k1",
+               *(f"fg-{k}-{d}" for k in ("duty", "busy") for d in (10, 25, 50)),
+               "fg-gang-25", "fg-gang-50"]
 
 
 class Gate(Policy):
@@ -537,19 +527,7 @@ def gate(spec: str) -> Gate:
 
 
 POLICIES = {"naive": Policy, "stagger": Stagger, "selective": Selective,
-            "fg-suspend": lambda: foreground("fg-suspend"),
-            "fg-protect": lambda: foreground("fg-protect"), "fg-prio": lambda: foreground("fg-prio"),
-            "fg-all": lambda: foreground("fg-all"),
-            "fg-lane": lambda: foreground("fg-lane"),
-            "fg-lane-hold": lambda: foreground("fg-lane-hold"),
-            "fg-lane-protect": lambda: foreground("fg-lane-protect"),
-            "fg-protect-k1": lambda: foreground("fg-protect-k1"),
-            "fg-protect-prefill": lambda: foreground("fg-protect-prefill"),
-            **{f"fg-{k}-{d}": (lambda k=k, d=d: foreground(f"fg-{k}-{d}"))
-               for k in ("duty", "busy") for d in (10, 25, 50)},
-            **{v: (lambda v=v: foreground(v)) for v in
-               ("fg-gang-25", "fg-gang-50", "fg-gang-25-free", "fg-gang-50-free",
-                "fg-busy-25-free")},
+            **{v: (lambda v=v: foreground(v)) for v in FG_VARIANTS},
             **{f"gate-{l}-{t}": (lambda l=l, t=t: Gate(l, t)) for l in (1, 2, 3, 4) for t in (1, 2, 4)}}
 
 # ---------------------------------------------------------------- KV residency
