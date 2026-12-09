@@ -225,6 +225,10 @@ class Foreground(Policy):
     protect_busy  measured version of the same cap: while protecting, one background
                 chunk runs at a time, and after a chunk that took t seconds the next
                 one waits t*(1-b)/b, so the GPU is busy at most a fraction b of the time
+    gang_s      with protect_busy: background chunks that ask within gang_s of the
+                first one join its burst, so they decode as one batch; the next burst
+                waits (burst length)*(1-b)/b. Batched decode costs about the same GPU
+                time as one stream, so this buys background work for free
     bg_chunk    background decode chunk (tokens), so it yields to the foreground fast
     bg_piece    background prefills are sent in pieces of this many tokens, so a
                 long prefill cannot block the foreground for more than one piece
@@ -238,6 +242,7 @@ class Foreground(Policy):
                  protect_set: set[str] | None = None, protect_k: int = 0,
                  protect_phase: str = "all", protect_duty: float | None = None,
                  duty_period: float = 2.0, protect_busy: float | None = None,
+                 gang_s: float | None = None,
                  bg_chunk: int | None = None, bg_piece: int = 0, fg: int = 0):
         super().__init__()
         self.fg, self.suspend, self.protect, self.prio = fg, suspend, protect, prio
@@ -247,8 +252,9 @@ class Foreground(Policy):
         self.protect_k, self.protect_phase = protect_k, protect_phase
         self.protect_duty, self.duty_period = protect_duty, duty_period
         self.protect_busy = protect_busy
-        self.bg_busy: int | None = None     # background agent running the paced chunk
-        self.busy_t0 = 0.0
+        self.gang_s = gang_s
+        self.inflight: set[int] = set()     # background agents running paced chunks
+        self.busy_t0 = 0.0                  # start of the current burst
         self.next_ok = 0.0                  # earliest start of the next paced chunk
         self.bg_llm: set[int] = set()      # background agents admitted while protecting
         self.cv = asyncio.Condition()
@@ -342,12 +348,15 @@ class Foreground(Policy):
                 if await self._duty_wait():
                     continue                # state may have changed while asleep
                 if self.protect_busy is not None and self._protecting():
-                    if self.bg_busy is not None:
+                    now = time.monotonic()
+                    join = (self.inflight and self.gang_s is not None
+                            and now - self.busy_t0 <= self.gang_s)
+                    if self.inflight and not join:
                         async with self.cv:
                             await self.cv.wait_for(
-                                lambda: self.bg_busy is None or not self._protecting())
+                                lambda: not self.inflight or not self._protecting())
                         continue
-                    dt = self.next_ok - time.monotonic()
+                    dt = 0.0 if join else self.next_ok - now
                     if dt > 0:
                         try:                # wake early if protection ends
                             async with self.cv:
@@ -358,7 +367,9 @@ class Foreground(Policy):
                         continue
                     if not self.clear.is_set():
                         continue
-                    self.bg_busy, self.busy_t0 = agent, time.monotonic()
+                    if not self.inflight:
+                        self.busy_t0 = time.monotonic()
+                    self.inflight.add(agent)
                     return
                 if self.clear.is_set():
                     return
@@ -373,10 +384,11 @@ class Foreground(Policy):
             await self.tools_ok.wait()
 
     def after_chunk(self, agent: int) -> None:
-        if agent == self.bg_busy:
-            now, b = time.monotonic(), self.protect_busy
-            self.next_ok = now + (now - self.busy_t0) * (1 - b) / b
-            self.bg_busy = None
+        if agent in self.inflight:
+            self.inflight.discard(agent)
+            if not self.inflight:
+                now, b = time.monotonic(), self.protect_busy
+                self.next_ok = now + (now - self.busy_t0) * (1 - b) / b
             self._notify()
 
     def llm_start(self, agent: int) -> None:
@@ -443,6 +455,14 @@ def foreground(variant: str) -> Foreground:
             suspend=True, prio=True, tool_hold=True, hold=HEAVY_TOOLS, protect=True,
             protect_set=HEAVY_TOOLS, protect_busy=b, bg_chunk=8, bg_piece=256))
            for b in (0.1, 0.25, 0.5)},
+        # ganged bursts; "-free" never pauses background CPU tools
+        **{f"fg-gang-{int(b * 100)}{'-free' if free else ''}": (lambda b=b, free=free: Foreground(
+            suspend=not free, prio=True, tool_hold=not free, hold=HEAVY_TOOLS, protect=True,
+            protect_set=HEAVY_TOOLS, protect_busy=b, gang_s=0.15, bg_chunk=8, bg_piece=256))
+           for b in (0.25, 0.5) for free in (False, True)},
+        "fg-busy-25-free": lambda: Foreground(
+            suspend=False, prio=True, protect=True, protect_set=HEAVY_TOOLS,
+            protect_busy=0.25, bg_chunk=8, bg_piece=256),
         # fg-lane plus holding background heavy tools while the foreground is busy
         "fg-lane-hold": lambda: Foreground(suspend=True, prio=True, tool_hold=True,
                                            hold=HEAVY_TOOLS, bg_chunk=8, bg_piece=256),
@@ -511,6 +531,9 @@ POLICIES = {"naive": Policy, "stagger": Stagger, "fg-suspend": lambda: foregroun
             "fg-protect-prefill": lambda: foreground("fg-protect-prefill"),
             **{f"fg-{k}-{d}": (lambda k=k, d=d: foreground(f"fg-{k}-{d}"))
                for k in ("duty", "busy") for d in (10, 25, 50)},
+            **{v: (lambda v=v: foreground(v)) for v in
+               ("fg-gang-25", "fg-gang-50", "fg-gang-25-free", "fg-gang-50-free",
+                "fg-busy-25-free")},
             **{f"gate-{l}-{t}": (lambda l=l, t=t: Gate(l, t)) for l in (1, 2, 3, 4) for t in (1, 2, 4)}}
 
 # ---------------------------------------------------------------- KV residency

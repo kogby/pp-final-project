@@ -221,3 +221,28 @@ def test_busy_knob():
         assert not await blocked(b.before_chunk(2))
 
     asyncio.run(go())
+
+
+def test_gang_knob():
+    import time
+    from agentsched.replay import HEAVY_TOOLS
+
+    async def go():
+        g = Foreground(suspend=False, protect=True, protect_set=HEAVY_TOOLS,
+                       protect_busy=0.5, gang_s=0.05)
+        g.tool_start(0, "spin")
+        await g.before_chunk(1)
+        await asyncio.wait_for(g.before_chunk(2), 0.02)       # joins the burst
+        await asyncio.sleep(0.1)
+        late = asyncio.create_task(g.before_chunk(3))         # too late to join
+        await asyncio.sleep(0.01)
+        assert not late.done()
+        g.after_chunk(1)
+        await asyncio.sleep(0.01)
+        assert not late.done()                                 # burst still running
+        g.after_chunk(2)                                       # burst ~0.12 s -> idle ~0.12 s
+        t0 = time.monotonic()
+        await late
+        assert time.monotonic() - t0 > 0.08
+
+    asyncio.run(go())
