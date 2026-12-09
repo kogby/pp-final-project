@@ -1,0 +1,47 @@
+{
+ "args": {
+  "bg": [
+   3
+  ],
+  "policies": [
+   "naive",
+   "fg-busy-50",
+   "fg-gang-50",
+   "fg-busy-25",
+   "fg-gang-25"
+  ],
+  "fg_reqs": 2,
+  "fg_where": "stratum == 'balanced' and steps <= 15",
+  "bg_where": "stratum in ['balanced', 'tool-bound'] and steps <= 15",
+  "ctx": 4096,
+  "max_out": 192,
+  "max_tool_s": 30.0,
+  "gap_cap": 10.0,
+  "chunk": 32,
+  "seed": 0,
+  "tag": "gang-r0"
+ },
+ "fg_ids": [
+  22894,
+  27690
+ ],
+ "bg_ids": [
+  15232,
+  40637,
+  3063,
+  40629,
+  6482,
+  12846
+ ],
+ "shape": {
+  "ctx_cap": 4096,
+  "summary_tokens": 1024,
+  "system_tokens": 1024,
+  "max_new": 1024,
+  "max_out": 192,
+  "max_tool_s": 30.0,
+  "time_scale": 1.0,
+  "max_human_s": 0.0,
+  "max_gap_s": 10.0
+ }
+}
