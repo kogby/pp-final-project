@@ -163,6 +163,9 @@ class Policy:
     def chunk_size(self, agent: int, default: int | None) -> int | None:
         return default
 
+    def after_chunk(self, agent: int) -> None:
+        """Called when the chunk admitted by before_chunk has finished."""
+
     def prefill_piece(self, agent: int) -> int:
         """Send this agent's new prompt tokens in pieces of this size (0 = at once)."""
         return 0
@@ -216,6 +219,12 @@ class Foreground(Policy):
                 protect_set (default PROTECT): on this SoC GPU work slows CPU tools.
                 protect_k background agents may still run LLM steps (0 = none), and
                 protect_phase "prefill" blocks only prefill (decode continues)
+    protect_duty instead of blocking, let background LLM chunks start only in the
+                first `protect_duty` of every `duty_period` seconds while protecting,
+                capping the GPU's busy fraction (and its share of the SoC power budget)
+    protect_busy  measured version of the same cap: while protecting, one background
+                chunk runs at a time, and after a chunk that took t seconds the next
+                one waits t*(1-b)/b, so the GPU is busy at most a fraction b of the time
     bg_chunk    background decode chunk (tokens), so it yields to the foreground fast
     bg_piece    background prefills are sent in pieces of this many tokens, so a
                 long prefill cannot block the foreground for more than one piece
@@ -227,7 +236,8 @@ class Foreground(Policy):
     def __init__(self, suspend: bool = True, protect: bool = False, prio: bool = False,
                  tool_hold: bool = False, hold: set[str] | None = None,
                  protect_set: set[str] | None = None, protect_k: int = 0,
-                 protect_phase: str = "all",
+                 protect_phase: str = "all", protect_duty: float | None = None,
+                 duty_period: float = 2.0, protect_busy: float | None = None,
                  bg_chunk: int | None = None, bg_piece: int = 0, fg: int = 0):
         super().__init__()
         self.fg, self.suspend, self.protect, self.prio = fg, suspend, protect, prio
@@ -235,6 +245,11 @@ class Foreground(Policy):
         self.hold = self.SUSPEND if hold is None else hold
         self.protect_set = self.PROTECT if protect_set is None else protect_set
         self.protect_k, self.protect_phase = protect_k, protect_phase
+        self.protect_duty, self.duty_period = protect_duty, duty_period
+        self.protect_busy = protect_busy
+        self.bg_busy: int | None = None     # background agent running the paced chunk
+        self.busy_t0 = 0.0
+        self.next_ok = 0.0                  # earliest start of the next paced chunk
         self.bg_llm: set[int] = set()      # background agents admitted while protecting
         self.cv = asyncio.Condition()
         self.fg_llm = False
@@ -296,6 +311,8 @@ class Foreground(Policy):
     def _admit(self, agent: int, phase: str) -> bool:
         if not self._protecting():
             return True
+        if self.protect_duty is not None or self.protect_busy is not None:
+            return True                     # limited in time instead
         if self.protect_phase == "prefill" and phase != "prefill":
             return True
         if agent in self.bg_llm:
@@ -305,12 +322,44 @@ class Foreground(Policy):
             return True
         return False
 
+    async def _duty_wait(self) -> bool:
+        """Sleep until the duty window is open; True if it had to wait."""
+        waited = False
+        while self.protect_duty is not None and self._protecting():
+            t = time.monotonic() % self.duty_period
+            if t < self.protect_duty * self.duty_period:
+                break
+            waited = True
+            await asyncio.sleep(self.duty_period - t)
+        return waited
+
     async def before_chunk(self, agent: int, phase: str = "decode") -> None:
         if agent == self.fg:
             return
         while True:
             await self.clear.wait()
             if self._admit(agent, phase):
+                if await self._duty_wait():
+                    continue                # state may have changed while asleep
+                if self.protect_busy is not None and self._protecting():
+                    if self.bg_busy is not None:
+                        async with self.cv:
+                            await self.cv.wait_for(
+                                lambda: self.bg_busy is None or not self._protecting())
+                        continue
+                    dt = self.next_ok - time.monotonic()
+                    if dt > 0:
+                        try:                # wake early if protection ends
+                            async with self.cv:
+                                await asyncio.wait_for(
+                                    self.cv.wait_for(lambda: not self._protecting()), dt)
+                        except asyncio.TimeoutError:
+                            pass
+                        continue
+                    if not self.clear.is_set():
+                        continue
+                    self.bg_busy, self.busy_t0 = agent, time.monotonic()
+                    return
                 if self.clear.is_set():
                     return
                 continue
@@ -322,6 +371,13 @@ class Foreground(Policy):
     async def before_tool(self, agent: int, tool: str) -> None:
         if agent != self.fg and self.suspend and tool in self.hold:
             await self.tools_ok.wait()
+
+    def after_chunk(self, agent: int) -> None:
+        if agent == self.bg_busy:
+            now, b = time.monotonic(), self.protect_busy
+            self.next_ok = now + (now - self.busy_t0) * (1 - b) / b
+            self.bg_busy = None
+            self._notify()
 
     def llm_start(self, agent: int) -> None:
         if agent == self.fg:
@@ -379,6 +435,14 @@ def foreground(variant: str) -> Foreground:
                                                  hold=HEAVY_TOOLS, protect=True,
                                                  protect_set=HEAVY_TOOLS, protect_phase="prefill",
                                                  bg_chunk=8, bg_piece=256),
+        **{f"fg-duty-{int(d * 100)}": (lambda d=d: Foreground(
+            suspend=True, prio=True, tool_hold=True, hold=HEAVY_TOOLS, protect=True,
+            protect_set=HEAVY_TOOLS, protect_duty=d, bg_chunk=8, bg_piece=256))
+           for d in (0.1, 0.25, 0.5)},
+        **{f"fg-busy-{int(b * 100)}": (lambda b=b: Foreground(
+            suspend=True, prio=True, tool_hold=True, hold=HEAVY_TOOLS, protect=True,
+            protect_set=HEAVY_TOOLS, protect_busy=b, bg_chunk=8, bg_piece=256))
+           for b in (0.1, 0.25, 0.5)},
         # fg-lane plus holding background heavy tools while the foreground is busy
         "fg-lane-hold": lambda: Foreground(suspend=True, prio=True, tool_hold=True,
                                            hold=HEAVY_TOOLS, bg_chunk=8, bg_piece=256),
@@ -445,6 +509,8 @@ POLICIES = {"naive": Policy, "stagger": Stagger, "fg-suspend": lambda: foregroun
             "fg-lane-protect": lambda: foreground("fg-lane-protect"),
             "fg-protect-k1": lambda: foreground("fg-protect-k1"),
             "fg-protect-prefill": lambda: foreground("fg-protect-prefill"),
+            **{f"fg-{k}-{d}": (lambda k=k, d=d: foreground(f"fg-{k}-{d}"))
+               for k in ("duty", "busy") for d in (10, 25, 50)},
             **{f"gate-{l}-{t}": (lambda l=l, t=t: Gate(l, t)) for l in (1, 2, 3, 4) for t in (1, 2, 4)}}
 
 # ---------------------------------------------------------------- KV residency
@@ -706,7 +772,10 @@ class Agent:
             t0 = self.log.now()
             if t0 - w0 > 1e-3:
                 self.log.add(agent=self.aid, rid=rid, step=i, kind="wait", t0=w0, t1=t0)
-            r = await self.c.complete(self.ctx[:end], 0, slot=slot)
+            try:
+                r = await self.c.complete(self.ctx[:end], 0, slot=slot)
+            finally:
+                self.pol.after_chunk(self.aid)
             self.log.add(agent=self.aid, rid=rid, step=i, kind="prefill", t0=t0,
                          t1=self.log.now(), n_prefill=r["n_prefill"], n_decode=0,
                          prefill_ms=r["prefill_ms"], decode_ms=0.0)
@@ -721,7 +790,10 @@ class Agent:
             t0 = self.log.now()
             if t0 - w0 > 1e-3:
                 self.log.add(agent=self.aid, rid=rid, step=i, kind="wait", t0=w0, t1=t0)
-            r = await self.c.complete(self.ctx, n, slot=slot)
+            try:
+                r = await self.c.complete(self.ctx, n, slot=slot)
+            finally:
+                self.pol.after_chunk(self.aid)
             self.log.add(agent=self.aid, rid=rid, step=i, kind="prefill" if first else "decode",
                          t0=t0, t1=self.log.now(), n_prefill=r["n_prefill"],
                          n_decode=r["n_decode"], prefill_ms=r["prefill_ms"],

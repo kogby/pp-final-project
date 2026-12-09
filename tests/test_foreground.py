@@ -168,3 +168,56 @@ def test_protect_knob():
         assert not await blocked(pf.before_chunk(1, "prefill"))
 
     asyncio.run(go())
+
+
+def test_duty_knob():
+    import time
+    from agentsched.replay import HEAVY_TOOLS
+
+    async def go():
+        d = Foreground(suspend=False, protect=True, protect_set=HEAVY_TOOLS,
+                       protect_duty=0.5, duty_period=0.2)
+        d.tool_start(0, "spin")
+        starts = []
+        for _ in range(6):
+            await d.before_chunk(1)
+            starts.append(time.monotonic() % 0.2)
+            await asyncio.sleep(0.03)
+        assert all(t < 0.1 + 0.01 for t in starts)          # only inside the on-window
+        d.tool_end(0, "spin")
+        t0 = time.monotonic()
+        for _ in range(5):
+            await d.before_chunk(1)
+        assert time.monotonic() - t0 < 0.01                  # no protection: no waiting
+
+    asyncio.run(go())
+
+
+def test_busy_knob():
+    import time
+    from agentsched.replay import HEAVY_TOOLS
+
+    async def blocked(coro) -> bool:
+        try:
+            await asyncio.wait_for(coro, 0.02)
+            return False
+        except asyncio.TimeoutError:
+            return True
+
+    async def go():
+        b = Foreground(suspend=False, protect=True, protect_set=HEAVY_TOOLS, protect_busy=0.5)
+        b.tool_start(0, "spin")
+        await b.before_chunk(1)
+        assert await blocked(b.before_chunk(2))             # one paced chunk at a time
+        await asyncio.sleep(0.1)
+        b.after_chunk(1)                                     # chunk took ~0.12 s
+        t0 = time.monotonic()
+        await b.before_chunk(2)                              # waits ~0.12 s idle
+        assert time.monotonic() - t0 > 0.08
+        b.after_chunk(2)
+        b.tool_end(0, "spin")                                # protection ends: no pacing
+        await asyncio.sleep(0)
+        assert not await blocked(b.before_chunk(1))
+        assert not await blocked(b.before_chunk(2))
+
+    asyncio.run(go())
