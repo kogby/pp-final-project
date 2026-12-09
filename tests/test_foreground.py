@@ -76,3 +76,33 @@ def test_gates_for_background_decode_and_tools():
         assert not await blocked(prio.before_chunk(1))
 
     asyncio.run(go())
+
+
+def test_gate_limits_llm_and_heavy_tools():
+    from agentsched.replay import Gate
+
+    async def go():
+        g = Gate(llm=1, tools=1)
+
+        async def blocked(coro) -> bool:
+            try:
+                await asyncio.wait_for(coro, 0.05)
+                return False
+            except asyncio.TimeoutError:
+                return True
+
+        await g.before_chunk(0)
+        assert not await blocked(g.before_chunk(0))     # holder keeps its place
+        assert await blocked(g.before_chunk(1))
+        g.llm_end(0)
+        await asyncio.sleep(0)
+        assert not await blocked(g.before_chunk(1))
+        await g.before_tool(2, "stream")
+        g.tool_start(2, "stream")
+        assert await blocked(g.before_tool(3, "pandas"))
+        assert not await blocked(g.before_tool(3, "sleep"))
+        g.tool_end(2, "stream")
+        await asyncio.sleep(0)
+        assert not await blocked(g.before_tool(3, "pandas"))
+
+    asyncio.run(go())

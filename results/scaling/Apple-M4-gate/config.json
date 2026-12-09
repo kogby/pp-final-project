@@ -1,0 +1,66 @@
+{
+ "args": {
+  "n": [
+   4
+  ],
+  "policies": [
+   "gate-4-1",
+   "gate-2-4",
+   "gate-2-1"
+  ],
+  "reqs": 1,
+  "mix": "synthetic",
+  "chunk": 32,
+  "ctx": 8192,
+  "max_tool_s": 30.0,
+  "max_out": 192,
+  "max_steps": 12,
+  "seed": 0,
+  "no_ideal": true,
+  "slots": null,
+  "offload": [
+   "resident"
+  ],
+  "tau": 2.0,
+  "human_cap": 0.0,
+  "gap_cap": 0.0,
+  "cache_ram": 0,
+  "tag": "gate",
+  "where": "stratum in ['balanced','tool-bound'] and steps <= 10",
+  "by_time": false,
+  "max_active_s": null,
+  "synth": false,
+  "tool_share": null
+ },
+ "shape": {
+  "ctx_cap": 8192,
+  "summary_tokens": 1024,
+  "system_tokens": 2048,
+  "max_new": 2048,
+  "max_out": 192,
+  "max_tool_s": 30.0,
+  "time_scale": 1.0,
+  "max_human_s": 0.0,
+  "max_gap_s": 0.0
+ },
+ "tool_s": {
+  "pandas-small": {
+   "s0": 0.3210547659546137,
+   "u": 0.42852448392659426
+  },
+  "spin": {
+   "s0": 0.0,
+   "u": 0.011150420461263922
+  },
+  "stream": {
+   "s0": 0.003153473190549372,
+   "u": 0.008413750740044095
+  }
+ },
+ "request_ids": [
+  26547,
+  30289,
+  1587,
+  17184
+ ]
+}

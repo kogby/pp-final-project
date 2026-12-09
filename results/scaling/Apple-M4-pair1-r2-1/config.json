@@ -1,0 +1,65 @@
+{
+ "args": {
+  "n": [
+   4
+  ],
+  "policies": [
+   "naive",
+   "stagger"
+  ],
+  "reqs": 1,
+  "mix": "synthetic",
+  "chunk": 32,
+  "ctx": 8192,
+  "max_tool_s": 15.0,
+  "max_out": 128,
+  "max_steps": 12,
+  "seed": 0,
+  "no_ideal": true,
+  "slots": 2,
+  "offload": [
+   "resident"
+  ],
+  "tau": 2.0,
+  "human_cap": 0.0,
+  "gap_cap": 0.0,
+  "cache_ram": 0,
+  "tag": "pair1-r2-1",
+  "where": "stratum in ['balanced','tool-bound'] and steps <= 6",
+  "by_time": false,
+  "max_active_s": null,
+  "synth": false,
+  "tool_share": null
+ },
+ "shape": {
+  "ctx_cap": 8192,
+  "summary_tokens": 1024,
+  "system_tokens": 2048,
+  "max_new": 2048,
+  "max_out": 128,
+  "max_tool_s": 15.0,
+  "time_scale": 1.0,
+  "max_human_s": 0.0,
+  "max_gap_s": 0.0
+ },
+ "tool_s": {
+  "pandas-small": {
+   "s0": 0.3640656218004341,
+   "u": 0.43840629485650706
+  },
+  "spin": {
+   "s0": 0.0,
+   "u": 0.012097245092607206
+  },
+  "stream": {
+   "s0": 0.03733665299498368,
+   "u": 0.008390195926099464
+  }
+ },
+ "request_ids": [
+  16270,
+  18080,
+  1036,
+  10711
+ ]
+}

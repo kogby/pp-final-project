@@ -294,9 +294,62 @@ def foreground(variant: str) -> Foreground:
     }[variant]()
 
 
+class Gate(Policy):
+    """Phase-aware admission: all KV stays resident, but at most `llm` agents run an
+    LLM step and at most `tools` heavy CPU tools run at once. An agent keeps its LLM
+    place for the whole step (prefill and every decode chunk). Waits (sleep, web,
+    subagent) are never limited, so agents in them overlap freely."""
+    name = "gate"
+    HEAVY = {"spin", "stream", "stream-1", "stream-2", "stream-4", "pandas", "pandas-small"}
+
+    def __init__(self, llm: int = 2, tools: int = 1):
+        super().__init__()
+        self.k_llm, self.k_tools = llm, tools
+        self.llm: set[int] = set()
+        self.cv = asyncio.Condition()
+
+    def _heavy(self) -> int:
+        return sum(t in self.HEAVY for t in self.running.values())
+
+    async def before_chunk(self, agent: int) -> None:
+        if agent in self.llm:
+            return
+        async with self.cv:
+            await self.cv.wait_for(lambda: len(self.llm) < self.k_llm)
+            self.llm.add(agent)
+
+    async def before_tool(self, agent: int, tool: str) -> None:
+        if tool not in self.HEAVY:
+            return
+        async with self.cv:
+            await self.cv.wait_for(lambda: self._heavy() < self.k_tools)
+            self.running[agent] = tool      # reserve before anyone else passes
+
+    def _wake(self) -> None:
+        async def notify():
+            async with self.cv:
+                self.cv.notify_all()
+        asyncio.get_event_loop().create_task(notify())
+
+    def llm_end(self, agent: int) -> None:
+        self.llm.discard(agent)
+        self._wake()
+
+    def tool_end(self, agent, tool):
+        super().tool_end(agent, tool)
+        self._wake()
+
+
+def gate(spec: str) -> Gate:
+    """'gate-L-T': at most L agents in LLM steps and T heavy tools at once."""
+    _, l, t = spec.split("-")
+    return Gate(int(l), int(t))
+
+
 POLICIES = {"naive": Policy, "stagger": Stagger, "fg-suspend": lambda: foreground("fg-suspend"),
             "fg-protect": lambda: foreground("fg-protect"), "fg-prio": lambda: foreground("fg-prio"),
-            "fg-all": lambda: foreground("fg-all")}
+            "fg-all": lambda: foreground("fg-all"),
+            **{f"gate-{l}-{t}": (lambda l=l, t=t: Gate(l, t)) for l in (1, 2, 3, 4) for t in (1, 2, 4)}}
 
 # ---------------------------------------------------------------- KV residency
 
