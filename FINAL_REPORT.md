@@ -80,7 +80,19 @@ Each step motivates the next one.
   | cmake build | 1.43x / 1.45x |
   | pytest | 1.13x / 1.21x |
 
-  None of them slows decode (0.93–1.05x, within the noise). Only bandwidth kernels do.
+  None of them slows decode: 0.94–1.03x, which is within the noise. The baseline is the mean of
+  the decode windows before and after each tool (Ethan's `1539523`). Only bandwidth kernels slow
+  decode.
+- **Real programs, M4 (`Apple-M4-real`; rg from `Apple-M4-real-grep`; B = 1 / 4):**
+
+  | tool | slowed by decode |
+  |---|---|
+  | g++ | 1.90x / 1.57x |
+  | cmake build | 2.92x / 2.80x |
+  | pytest | 2.02x / 1.72x |
+  | rg | 1.24x / 1.32x |
+
+  Decode moves 0.90–1.12x.
 - **Cause, M4: shared power budget.**
   - P-core clocks fall 4.0 → 3.4 → 2.6 GHz as GPU power rises 0 → 13 → 17 W (idle, decode,
     prefill).
@@ -102,10 +114,13 @@ Each step motivates the next one.
   |---|---|
   | synthetic stream | ~1.19 |
   | synthetic pandas | ~1.45 |
-  | rg (real2, B = 1) | 1.61 |
-  | g++ (real2, B = 1) | 1.62 |
-  | cmake build (real2, B = 1) | 1.68 |
-  | pytest (real2, B = 1) | 1.90 |
+  | rg (real2, B = 1) | 1.60 |
+  | g++ (real2, B = 1) | 1.64 |
+  | cmake build (real2, B = 1) | 1.70 |
+  | pytest (real2, B = 1) | 1.92 |
+
+  On the M4 (real programs, B = 1): rg 1.71, g++ 1.53, pytest 1.49, cmake build 1.24. So the
+  rule holds on both machines.
 
 - **The policies agree:**
   - Stagger (pause decode during every tool) is worse than Naive from N = 4 on.
@@ -201,15 +216,34 @@ Each step motivates the next one.
   | fg-busy-25 | 1.08x | 31% | 58% |
   | fg-lane-protect | 0.98x | 0.3% | 48% |
 
+- **M4 v2 (Ethan), median over the same seeds and the same requests per seed:**
+
+  | policy | fg slowdown | bg work vs naive | total work vs naive |
+  |---|---|---|---|
+  | naive | 2.91x | 100% | 100% |
+  | fg-lane (LLM priority) | 1.69x | 67% | 96% |
+  | fg-busy-50 | 1.28x | 30% | 76% |
+  | fg-gang-50 | 1.22x | 32% | 81% |
+  | fg-busy-25 | 1.17x | 24% | 75% |
+  | fg-lane-protect | 1.04x | 2% | 66% |
+
+  This supersedes the M4 table in ROADMAP Phase 7, whose v1 runs starved the background
+  agents.
 - **Platform dependence (R3 explains it):**
-  - On the GB10, LLM priority alone does nothing. Throttling background GPU work does.
-  - On the M4, LLM priority alone halved the slowdown.
-- **Gang beats busy at 50%** in every round, on both foreground slowdown and background work.
-- **Naive foreground slowdown depends on the sample:** 1.29–1.91x across seeds, so the report
-  gives the range.
-- **M4 v2: pending (Ethan).** The M4 table in ROADMAP Phase 7 comes from v1 runs in which the
-  background agents were starved, so it cannot be used.
-- **Source:** `results/foreground/NVIDIA-GB10-frontier-fg2/frontier.png`,
+  - On the same requests, naive hurts the foreground about twice as much on the M4 (2.91x)
+    as on the GB10 (1.53x).
+  - LLM priority alone (fg-lane) cuts the M4 slowdown from 2.91x to 1.69x and keeps 96% of
+    total work. On the GB10 it does nothing (1.53x → 1.56x).
+  - Beyond that, throttling background GPU work is what helps on both machines.
+- **Every policy lowers total work on both machines** (48–96% of naive), as R4 predicts.
+- **Gang vs busy at 50%:**
+  - On the GB10, gang wins in every round on both axes.
+  - On the M4, gang wins in 2 of 3 rounds (medians 1.22x vs 1.28x, 32% vs 30%); in seed 0
+    busy wins on both.
+  - Total work is 81% vs 65% on the GB10 and 81% vs 76% on the M4.
+- **Naive foreground slowdown depends on the sample:** 1.29–1.91x on the GB10 and 2.63–3.40x
+  on the M4, so the report gives the ranges.
+- **Source:** `results/foreground/{NVIDIA-GB10,Apple-M4}-frontier-fg2/frontier.png`,
   `GB10_RUN_NOTES.md`.
 
 ## Report sections (course template)
@@ -217,7 +251,8 @@ Each step motivates the next one.
 1. **Summary.** The thesis in one paragraph, plus the two headline numbers:
    - offload: at N/S = 3, throughput 1.3–1.4x over an admission limit, recovering 85–115% of
     the capacity gap across 3 request samples;
-   - foreground: 1.53x → 1.17x for 65% of background work.
+   - foreground: on the GB10, 1.53x → 1.17x while keeping 65% of background work; on the M4,
+    LLM priority alone takes 2.91x → 1.69x.
 2. **Background.**
    - The agent loop, and the TraceLab workload (strata: 58% of requests are tool-free chats with
      11% of active time).
@@ -267,8 +302,8 @@ Main figures for the report and the poster:
 5. A combined-progress bar chart per tool, with the line at 1. **New figure, to make (R4).**
 6. `results/offload/NVIDIA-GB10/e1.png`: move vs recompute (R5).
 7. `results/scaling/gb10_humancap_p95.png` (or toolcap): offload gain vs idle time (R5).
-8. `results/foreground/NVIDIA-GB10-frontier-fg2/frontier.png`: the frontier (R6), with the M4
-   frontier next to it once v2 lands.
+8. `results/foreground/NVIDIA-GB10-frontier-fg2/frontier.png` and
+   `results/foreground/Apple-M4-frontier-fg2/frontier.png`: the frontier on both machines (R6).
 9. A timeline of N replayed agents, from `experiments/timeline.py` (poster).
 
 ## Proposal targets: what the report says
@@ -293,8 +328,8 @@ Main figures for the report and the poster:
 | E3 reference, S = 6, seed 0 (`e3-ref-s0`) | GB10 | done (Dec 11 02:31–03:28, Taiwan time) |
 | E3 repeats, S = 2, N = 4/6, resident/drop/tool, seeds 1 and 2 (`e3-rep-s1/s2`) | GB10 | done (03:28–06:28) |
 | E3 references, S = 6, seeds 1 and 2 (`e3-ref-s1/s2`) | GB10 | done (06:28–07:07) |
-| Foreground v2, seeds 0/1/2 | M4 | **needed** (Ethan) |
-| Real-tool profiles with the grep fix | M4 | optional (Ethan) |
+| Foreground v2, seeds 0/1/2 | M4 | done (Ethan, `Apple-M4-fg2-r*`, `Apple-M4-frontier-fg2`) |
+| Real-tool profiles with the grep fix | M4 | done (Ethan, `Apple-M4-real`, `Apple-M4-real-grep`) |
 | Reduced E3 + `llm_rates` | M5 Pro | optional; shows a capacity limit that is real |
 
 ## Threats to validity (state them in the report)
