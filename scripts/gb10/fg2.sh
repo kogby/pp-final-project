@@ -1,8 +1,9 @@
 #!/bin/bash
 # Foreground/background study, fixed policies (no background tool holding; same requests
-# as the M4). About 2.5 h.
+# as the M4). About 3 h.
 #   source scripts/gb10/env.sh && (setsid nohup scripts/gb10/fg2.sh > logs/fg2.log 2>&1 < /dev/null &)
-# Results: results/foreground/NVIDIA-GB10-fg2-r{0,1,2}/, results/interference/NVIDIA-GB10-threadcap/
+# Results: results/foreground/NVIDIA-GB10-fg2-r{0,1,2}/,
+#          results/interference/NVIDIA-GB10-{threadcap,real}/
 set -u
 source "$(dirname "$0")/env.sh"
 cd "$REPO" && mkdir -p logs
@@ -25,5 +26,11 @@ done
 snap threadcap
 "$PY" experiments/interference.py --tools stream stream-4 stream-2 stream-1 --batch 1 4 \
   --rounds 3 --tag threadcap || echo "FAILED threadcap"
+# 3. Real-tool profiles, both directions: tool slowdown and decode slowdown (~25 min).
+#    Uses the workspace from `toolsuite setup` (fg.sh step 1b).
+snap real
+"$PY" -m agentsched.toolsuite setup || echo "FAILED toolsuite setup"
+"$PY" experiments/interference.py --tools grep compile build test --batch 1 4 \
+  --rounds 3 --tag real || echo "FAILED real profiles"
 snap done
 echo FG2_DONE

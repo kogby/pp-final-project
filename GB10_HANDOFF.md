@@ -15,7 +15,7 @@ git commit -m "GB10 tool-vs-LLM, chunk overhead and power runs" && git pull --re
 
 (Don't commit `results/foreground/NVIDIA-GB10-fg-*`; delete them.)
 
-## Run v2 (about 2.5 h, no root)
+## Run v2 (about 3 h, no root)
 
 ```bash
 git pull
@@ -47,6 +47,7 @@ git add results/foreground results/interference && git commit -m "GB10 foregroun
 |---|---|---|---|
 | 1 | `experiments/foreground.py --bg 3`, 3 rounds | ~2 h | Latency/throughput trade-off, same settings and requests as the M4 |
 | 2 | `experiments/interference.py --tools stream stream-4 stream-2 stream-1 --tag threadcap` | ~25 min | Running the bandwidth kernel on fewer threads (same work) next to decode: does limiting its share raise combined progress? |
+| 3 | `experiments/interference.py --tools grep compile build test --tag real` | ~25 min | Real-tool profiles in both directions: how much each tool is slowed and how much it slows decode |
 
 Policies in step 1 (rotated order each round):
 
