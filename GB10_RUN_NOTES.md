@@ -1,4 +1,4 @@
-# GB10 run notes (Dec 10): fg.sh v1 and fg2.sh v2
+# GB10 run notes (Dec 10–11): fg.sh v1, fg2.sh v2 and the real-tool rerun
 
 Reply to `GB10_HANDOFF.md`. Times are Taiwan time (UTC+8).
 
@@ -7,8 +7,10 @@ Reply to `GB10_HANDOFF.md`. Times are Taiwan time (UTC+8).
 - `fg2.sh` (v2, with your g++ and per-round seed commits) ran to completion, 17:30–19:27
   (1 h 57 min, no step failed). Results are below and committed: `results/foreground/NVIDIA-GB10-fg2-r{0,1,2}`,
   `NVIDIA-GB10-frontier-fg2`, `results/interference/NVIDIA-GB10-{threadcap,real}`.
-- **Step 3 (real-tool profiles) is only half valid:** `build` and `grep` were not measured
-  properly. See "Real-tool profiles" below.
+- **Step 3 rerun (Dec 11, 01:16–01:35, 19 min, no errors):** with your `interference.py` fixes
+  plus one more for `grep` (`bb9958b`, below). The results are in
+  `results/interference/NVIDIA-GB10-real2`, and all four tools are valid now. The first run
+  (`NVIDIA-GB10-real`) is kept but is invalid for build and grep.
 - `fg.sh` v1 ran earlier, 14:05–16:58. Its steps 1–2 and its foreground rounds (old policies,
   starved background) are committed too. They are covered in the second half of this file.
 
@@ -77,7 +79,42 @@ Either way, capping the tool's threads moves progress from the tool to decode; i
 the total. Also note that the thread-capped variants are slowed *more* by decode (3.3–3.8x) than
 the full-thread one (1.9–2.0x).
 
-## Real-tool profiles (step 3): only compile and test are valid
+## Real-tool profiles (step 3), rerun: `NVIDIA-GB10-real2`
+
+Medians of 3 rounds:
+
+| tool | alone (one measurement) | tool slowdown B=1 / B=4 | decode slowdown B=1 / B=4 |
+|---|---|---|---|
+| grep (rg, ~260 runs of 14 ms) | 3.7 s | 1.59x / 1.59x | 1.02x / 1.01x |
+| compile (g++) | 5.3 s | 1.67x / 1.56x | 0.98x / 0.97x |
+| build (cmake, cleaned each run) | 19.8 s | 1.43x / 1.45x | 1.02x / 1.00x |
+| pytest | 13.9 s | 1.13x / 1.21x | 0.99x / 0.94x |
+
+- **This matches `tool_vs_llm` (v1):** rg 1.63x and build 1.49x there.
+- **Real programs are slowed 1.1–1.7x, but they do not slow decode.** Every decode slowdown is
+  within 0.93–1.05x, whether the baseline is the window before the tool or the one after it
+  (your `2e7086c`). The two baselines differ by up to ~5%, so read anything under 1.05x as
+  noise. On the GB10 only the bandwidth kernels slow decode (stream 1.40x).
+
+### One more fix for grep (`bb9958b`)
+
+Your `969e573` repeats rg, but each repeat still went through `profile()`, which polls every
+50 ms. That makes every run read as ~58 ms, while rg actually takes ~14 ms on the GB10 (30 runs
+each, timed with and without polling). Two problems follow:
+
+- **rg's slowdown is hidden:** a 1.6x slower rg still finishes before the next poll.
+- **decode's slowdown is diluted:** rg runs only ~1/4 of the measured window.
+
+`run()` now times one unpolled run to size k, then repeats tools without a `reset` inside a
+single `sh` loop under one `profile()` call, so the polling error is paid once per ~4 s. CPU
+time comes from `RUSAGE_CHILDREN`, since psutil misses most 14 ms children. With this, rg reads
+14.0 ms per run, against 14.1 ms timed without polling. Tools of k = 1 and tools with a reset
+(build) are measured as in your version. The same issue would hit the M4 run, if you rerun
+`--tools grep` there.
+
+## Real-tool profiles (step 3), first run: only compile and test were valid
+
+Kept in `results/interference/NVIDIA-GB10-real`, superseded by `-real2` above.
 
 | tool | alone | tool slowdown B=1 / B=4 | decode slowdown B=1 / B=4 |
 |---|---|---|---|
