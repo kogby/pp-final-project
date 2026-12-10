@@ -129,9 +129,10 @@ Each step motivates the next one.
   - oracle: knows tool durations and prefetches.
 - **E1 (GB10, 32k):** re-prefill takes 14.1 s, while save takes 1.77 s and restore 0.38 s. A save
   or restore stalls every slot while it runs.
-- **E3 (GB10):**
-  - **p95:** offload pays from N/S = 2, with p95 1.5–2x better at N = 4. The gain grows with idle
-    time (tool mode, N = 6): tool cap 30 / 120 / 600 s gives 1.66 / 1.75 / 1.96x, and human cap
+- **E3 sweeps (GB10, seed 0, one run per cell):**
+  - **p95:** in this sample offload pays from N/S = 2, with p95 1.5–2x better at N = 4. The
+    repeats below show that this part depends on the sample. The gain grows with idle time
+    (tool mode, N = 6): tool cap 30 / 120 / 600 s gives 1.66 / 1.75 / 1.96x, and human cap
     30 / 120 / 600 s gives 1.39 / 1.75 / 3.04x.
   - **Makespan:** at N/S = 3, makespan improves 1.35–1.6x. Below that, the longest agent sets
     it.
@@ -142,25 +143,42 @@ Each step motivates the next one.
     percent of oracle.
   - **Robustness:** tau of 1 / 2 / 4 s makes no difference. Transfer stalls take 4–84 s per run,
     under 10% of makespan.
-- **Recovered gap (the proposal's metric, with Ideal = enough memory for every agent):**
-  - Defined as (S = 2 resident − S = 2 offload) / (S = 2 resident − all resident), on p95.
-  - **Reference run:** `e3-ref-s0` (Dec 11) has the same 12 requests as `e3-tool120`, with S = 6
-    so every agent stays resident. Its solo times match Dec 7 within 3% for 11 of 12 requests
-    (one tool-heavy request is 16% faster).
+- **Repeats and the recovered gap (Dec 11):**
+  - **Setup:**
+    - The headline cells (S = 2, N = 4/6, resident/drop/tool) were rerun on two more request
+      samples (seeds 1 and 2).
+    - Every sample also got a reference run with S = 6, so every agent stays resident. This is
+      the proposal's Ideal redefined as "enough memory".
+    - Recovered gap = (offload − S=2 resident) / (all resident − S=2 resident).
+  - **Throughput at N = 6 (N/S = 3), tool mode, in requests per minute:**
 
-    | N | S=2 resident p95 | all resident p95 | tool p95 | recovered (tool) | drop / lru / oracle |
+    | seed | S=2 resident | all resident | tool | gain vs resident | recovered |
     |---|---|---|---|---|---|
-    | 4 | 459 s | 291 s | 305 s | 92% | 92% / 97% / 96% |
-    | 6 | 635 s | 378 s | 362 s | 106% | 95% / 102% / 111% |
+    | 0 | 0.79 | 1.06 | 1.10 | 1.39x | 115% |
+    | 1 | 1.01 | 1.38 | 1.32 | 1.31x | 85% |
+    | 2 | 0.71 | 0.95 | 0.92 | 1.29x | 89% |
 
-  - **Throughput at N = 6:** tool 1.10 req/min against 1.06 for all resident, and makespan
-    655 s against 679 s. So with 2 slots and offload, six agents finish as fast as with
-    memory for all six. The 4% edge is within the 1–5% run-to-run spread, so the report should
-    say "matches", not "beats".
-  - **Why it can match:** decode bandwidth (R2). Six 32k agents decoding together run at
-    15.4 tok/s each, against about 27 with two slots. Waiting for a slot costs about as much as
-    sharing bandwidth with all six, so a small slot pool with offload loses little. This ties
-    R5 back to R2.
+    Drop gains 1.25–1.35x and recovers 73–103%. Tool's p95 at N = 6 is 1.75 / 1.37 / 1.13x
+    better than resident.
+  - **At N/S = 2 the gain depends on the sample.**
+    - At N = 4, tool's p95 gain is 1.50 / 1.29 / 0.84x, and its throughput gain is
+      1.00 / 1.03 / 1.30x.
+    - In seed 2 the all-resident run has a *worse* p95 (454 s) than S = 2 resident (351 s).
+      With 8 requests, p95 is the slowest request, and its time is set by how many agents share
+      decode bandwidth, not by slots.
+  - **Moving beats recomputing at N = 6 in every sample:**
+    - Tool's p95 is 7–15% lower than drop's: 362 vs 390, 262 vs 306 and 549 vs 606 s.
+    - Its throughput is about 3% higher.
+    - At N = 4 the two are within 7%.
+  - **The comparisons are paired:**
+    - Seed 0's reference uses the Dec 7 requests, and its solo times are within 3% for 11 of 12
+      requests (one is 16% faster).
+    - Seeds 1 and 2 ran their S = 2 and S = 6 cells on the same day.
+  - **Why so much is recovered:** decode bandwidth (R2). In seed 0, six 32k agents decoding
+    together run at 15.4 tok/s each, against about 27 with two slots. So waiting for a slot costs
+    about as much as sharing bandwidth with all six. This ties R5 back to R2.
+  - **For the report:** the robust offload result is throughput at N/S = 3 (1.3–1.4x, 85–115% of
+    the capacity gap). p95 at N/S = 2 depends on the sample.
 - **Why offload does not care about the human-approval confound:** recorded shell time
   includes humans approving calls. The KV is idle either way.
 - **Source:** `results/offload/NVIDIA-GB10/e1.png`, `results/scaling/GB10_E3_summary.csv`,
@@ -197,7 +215,8 @@ Each step motivates the next one.
 ## Report sections (course template)
 
 1. **Summary.** The thesis in one paragraph, plus the two headline numbers:
-   - offload: p95 1.5–3x;
+   - offload: at N/S = 3, throughput 1.3–1.4x over an admission limit, recovering 85–115% of
+    the capacity gap across 3 request samples;
    - foreground: 1.53x → 1.17x for 65% of background work.
 2. **Background.**
    - The agent loop, and the TraceLab workload (strata: 58% of requests are tool-free chats with
@@ -257,8 +276,9 @@ Main figures for the report and the poster:
 - **Recover ≥ 50% of the Naive–Ideal p95 gap at N ≥ 8: not met** by time-shifting policies
   (Selective recovers 0%).
   - The reason is R4: Ideal assumes every agent has the bandwidth to itself.
-  - With Ideal defined as "enough memory for every agent", offload recovers 92% of the p95 gap
-    at N = 4 and all of it at N = 6 (R5, seed 0; the seed 1/2 repeats are running).
+  - With Ideal defined as "enough memory for every agent", offload at N/S = 3 recovers 85–115%
+    of the throughput gap across three request samples (R5). On p95 it recovers 83–106% in
+    seeds 0 and 1. Seed 2 has almost no p95 gap to recover.
 - **Match Stagger's p95 with ≥ 20% more throughput: partly met.** Selective has 13–15% more
   throughput, with better p95.
 - **Two platforms, same engine:** the GB10 is complete. The Mac side is split across two
@@ -271,16 +291,18 @@ Main figures for the report and the poster:
 | experiment | machine | status |
 |---|---|---|
 | E3 reference, S = 6, seed 0 (`e3-ref-s0`) | GB10 | done (Dec 11 02:31–03:28, Taiwan time) |
-| E3 repeats, S = 2, N = 4/6, resident/drop/tool, seeds 1 and 2 (`e3-rep-s1/s2`) | GB10 | queued after the reference |
-| E3 references, S = 6, seeds 1 and 2 (`e3-ref-s1/s2`) | GB10 | queued last; can be dropped if late |
+| E3 repeats, S = 2, N = 4/6, resident/drop/tool, seeds 1 and 2 (`e3-rep-s1/s2`) | GB10 | done (03:28–06:28) |
+| E3 references, S = 6, seeds 1 and 2 (`e3-ref-s1/s2`) | GB10 | done (06:28–07:07) |
 | Foreground v2, seeds 0/1/2 | M4 | **needed** (Ethan) |
 | Real-tool profiles with the grep fix | M4 | optional (Ethan) |
 | Reduced E3 + `llm_rates` | M5 Pro | optional; shows a capacity limit that is real |
 
 ## Threats to validity (state them in the report)
 
-- **E3 sample size:** each E3 cell ran once with 12 requests, so p95 is close to the slowest
-  request. The seed 1/2 repeats address this.
+- **E3 sample size:** each cell has 8–12 requests, so p95 is close to the slowest request.
+  - The seed 1/2 repeats show that throughput at N/S = 3 holds across samples, while p95 at
+    N/S = 2 does not.
+  - The cap and tau sweeps are seed 0 only.
 - **Why limit S on a 128 GB machine:** with Qwen3-8B on the GB10, S = 2 or 4 is imposed by us.
   Give a capacity table:
   - KV is 144 KiB per token, so 4.5 GiB per agent at 32k.

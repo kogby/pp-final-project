@@ -18,3 +18,7 @@
 | 2026-12-08 19:53 | e3-tau4 | 1 h 05 min | 1.14 | 無 | 每組的 tokens_match_solo 都是 True，slot 檔都有清乾淨 |
 | 2026-12-09 10:08 | 補編 llama-bench；LLM 速率掃描 | 9 min | 0.08 | 無 | Kogby |
 | 2026-12-09 10:17 | nsweep：N 1/2/4/8/12，naive / stagger / selective，8k | 3 h 11 min | 1.16 | 無 | 每組 tokens_match_solo 都是 True |
+| 2026-12-11 02:31 | e3-ref-s0：tool120 設定、S=6、N 4/6、resident（同 e3-tool120 的 request） | 57 min | 0.30 | 無 | Kogby；`scripts/gb10/e3_final.sh` 第 1 組；tokens_match_solo 都是 True |
+| 2026-12-11 03:28 | e3-rep-s1：S=2、N 4/6、resident/drop/tool、seed 1 | 1 h 14 min | （接續） | 無 | |
+| 2026-12-11 04:42 | e3-rep-s2：同上、seed 2 | 1 h 46 min | （接續） | 無 | |
+| 2026-12-11 06:28 | e3-ref-s1 / e3-ref-s2：S=6 參考點、--no-ideal | 16 / 23 min | （接續） | 無 | slot 檔都有清乾淨；跑完後 load 1.26 |
