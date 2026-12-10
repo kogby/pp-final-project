@@ -1,33 +1,126 @@
-# GB10 run notes (Dec 10): fg.sh v1, and what to know before v2
+# GB10 run notes (Dec 10): fg.sh v1 and fg2.sh v2
 
 Reply to `GB10_HANDOFF.md`. Times are Taiwan time (UTC+8).
 
 ## Status
+
+- `fg2.sh` (v2, with your g++ and per-round seed commits) ran to completion, 17:30–19:27
+  (1 h 57 min, no step failed). Results are below and committed: `results/foreground/NVIDIA-GB10-fg2-r{0,1,2}`,
+  `NVIDIA-GB10-frontier-fg2`, `results/interference/NVIDIA-GB10-{threadcap,real}`.
+- **Step 3 (real-tool profiles) is only half valid:** `build` and `grep` were not measured
+  properly. See "Real-tool profiles" below.
+- `fg.sh` v1 ran earlier, 14:05–16:58. Its steps 1–2 and its foreground rounds (old policies,
+  starved background) are committed too. They are covered in the second half of this file.
+
+## v2 foreground frontier (bg 3, seeds 0/1/2)
+
+Median over the 3 rounds, `results/foreground/NVIDIA-GB10-frontier-fg2/frontier.csv`:
+
+| policy | fg slowdown | bg work vs naive | total work vs naive |
+|---|---|---|---|
+| naive | 1.53x | 100% | 100% |
+| fg-lane | 1.56x | 92% | 93% |
+| fg-busy-50 | 1.21x | 45% | 65% |
+| fg-gang-50 | 1.17x | 65% | 81% |
+| fg-busy-25 | 1.08x | 31% | 58% |
+| fg-lane-protect | 0.98x | 0.3% | 48% |
+
+Foreground slowdown per round (alone latency 41 / 69 / 121 s for seeds 0 / 1 / 2):
+
+| policy | seed 0 | seed 1 | seed 2 |
+|---|---|---|---|
+| naive | 1.29x | 1.91x | 1.53x |
+| fg-lane | 1.25x | 1.86x | 1.56x |
+| fg-busy-50 | 1.16x | 1.29x | 1.21x |
+| fg-gang-50 | 1.11x | 1.21x | 1.17x |
+| fg-busy-25 | 1.08x | 1.12x | 1.08x |
+| fg-lane-protect | 1.00x | 0.97x | 0.98x |
+
+- **No more starvation.** Background heavy tools completed per round: naive 5 / 13 / 24,
+  fg-gang-50 4 / 4 / 10, fg-busy-50 2 / 3 / 8. Only fg-lane-protect stays at 1 / 0 / 0, which is
+  expected at that end of the curve.
+- **LLM priority alone does nothing on the GB10:** fg-lane is 1.56x, against 1.53x for naive. The
+  foreground spends most of its time in tools, and what slows it is background GPU work slowing
+  those tools, which fg-lane leaves alone. On the M4 (v1), LLM priority halved the slowdown.
+- **Gang beats busy at 50%, in every round and on both axes:** fg slowdown 1.11 / 1.21 / 1.17 vs
+  1.16 / 1.29 / 1.21, and background work 1.52 / 0.93 / 1.32 vs 1.41 / 0.62 / 0.92 solo-s per
+  second. On the GB10 this is a clear gain, not the modest one seen on the M4.
+- **Protection costs total throughput:** fg-busy-25 brings the foreground to 1.08x, but total work
+  falls to 58% of naive.
+- **The naive slowdown depends on the sample** (1.29x–1.91x across seeds), so report the per-seed
+  range, not only the median.
+
+## Thread cap (step 2)
+
+`stream` with 20 / 4 / 2 / 1 threads (same work) next to 1 or 4 decode streams, medians of 3
+rounds (`results/interference/NVIDIA-GB10-threadcap`):
+
+| tool | B | tool wall (alone, full-thread stream: 9.68 s) | tool slowdown vs own alone | decode slowdown |
+|---|---|---|---|---|
+| stream | 1 | 19.4 s | 2.01x | 1.40x |
+| stream-4 | 1 | 30.8 s | 2.66x | 1.15x |
+| stream-2 | 1 | 58.3 s | 3.73x | 1.04x |
+| stream-1 | 1 | 101.8 s | 3.75x | 1.06x |
+| stream | 4 | 18.9 s | 1.90x | 1.41x |
+| stream-4 | 4 | 32.4 s | 2.87x | 1.13x |
+| stream-2 | 4 | 54.5 s | 3.53x | 1.09x |
+| stream-1 | 4 | 98.1 s | 3.31x | 1.00x |
+
+Fewer threads give decode back most of its speed, but the tool slows down by more than decode
+gains. Combined progress (tool + decode, each relative to running alone) behaves like this:
+
+- **Tool progress measured against full-thread stream alone** (the work is the same): 1.22 →
+  1.18 → 1.13 → 1.04 at B = 1, and 1.22 → 1.18 → 1.10 → 1.10 at B = 4.
+- **Tool progress measured against each variant's own alone time:** flat, 1.20–1.31.
+
+Either way, capping the tool's threads moves progress from the tool to decode; it does not raise
+the total. Also note that the thread-capped variants are slowed *more* by decode (3.3–3.8x) than
+the full-thread one (1.9–2.0x).
+
+## Real-tool profiles (step 3): only compile and test are valid
+
+| tool | alone | tool slowdown B=1 / B=4 | decode slowdown B=1 / B=4 |
+|---|---|---|---|
+| compile (g++) | 5.3 s | 1.69x / 1.64x | 0.96x / 0.98x |
+| pytest | 13.9 s | 1.24x / 1.16x | 1.01x / 0.96x |
+| build | 0.17 s | (invalid) | (invalid) |
+| grep | 0.06 s | (invalid) | inf |
+
+- **`build` was a no-op.** `interference.py` runs `TOOLS[name].cmd()` without the tool's `reset`
+  (`cmake --build build --target clean`), so every build after the first does nothing (0.17 s).
+- **`grep` is a single 0.06 s rg run** with no units or repeats, too short for any decode sample to
+  end inside it, so its decode slowdown comes out as inf.
+- **For now, take build and rg from `tool_vs_llm` (v1, committed):** under decode, build 1.49x and
+  rg 1.63x. `tool_vs_llm` resets build and repeats grep to about 4 s via `run_tool`/`calibrate`.
+- **Possible fix:** in `interference.py`, run `reset` before each tool run and repeat short tools to
+  a target duration, the way `tool_vs_llm.py` does.
+- The direction that worked: real programs do **not** slow decode here (compile 0.96–0.98x,
+  pytest 0.96–1.01x); only the bandwidth kernels do (stream 1.40x).
+
+## Is the M4 v2 using the same seeds?
+
+The GB10 rounds use `--seed` = round index, so for "same requests as the M4" to hold, the M4 v2
+rounds need seed 0 / 1 / 2 in the same way. There are no `Apple-M4-fg2-*` results in the repo yet.
+
+## v1 status (`fg.sh`, 14:05–16:58)
 
 - `fg.sh` v1 ran to completion, 14:05–16:58 (2 h 53 min, no step failed). v2 was pushed at 16:48,
   while the v1 run was still going, so the v1 foreground rounds ran with the old policies.
 - **Committed:** `results/tool_vs_llm/NVIDIA-GB10{,-real}`, `results/chunk_overhead/NVIDIA-GB10`,
   `results/power_check/NVIDIA-GB10`, and also the v1 foreground rounds
   (`results/foreground/NVIDIA-GB10-fg-{r0,r1,r2,bg7}`, `NVIDIA-GB10-frontier`). They use the old
-  policies, so they are a record of the starvation, not frontier data; v2 writes to `fg2-*`, so
-  nothing collides.
-- **`fg2.sh` (v2) not started yet.**
+  policies, so they are a record of the starvation, not frontier data.
 
-## Deviation: no clang++ on the GB10
+## No clang++ on the GB10 (resolved in v2)
 
-The box has gcc/g++ only, and we have no sudo. The `compile` tool (clang++) fails `calibrate`,
-which aborts the whole step, so step 1b ran `--tools grep build test`. `NVIDIA-GB10-real`
-has no `compile` row.
+The box has gcc/g++ only, and we have no sudo. In v1 the `compile` tool (clang++) failed
+`calibrate`, so step 1b ran `--tools grep build test`, and `tool_vs_llm/NVIDIA-GB10-real` has no
+`compile` row. v2 uses g++ there, so GB10 compile numbers come from a different compiler than
+the M4's.
 
-`fg2.sh` step 3 (`interference.py --tools grep compile build test`) will fail the same way
-(`profile` cannot start clang++). Unless you say otherwise, I'll run it without `compile`.
-Another option: let `compile` use `$CXX` or fall back to g++, the way `toolsuite.setup` already
-picks `cc`. That gives a GB10 compile number, but from a different compiler than the M4's.
+## Timing (v1)
 
-## Timing
-
-Foreground rounds took 34–38 min each (bg 3), not ~15. The bg 7 round took 42 min. So `fg2.sh`
-(3 rounds + 2 × 25 min) will probably take 3–3.5 h.
+Foreground rounds took 34–38 min each (bg 3); the bg 7 round took 42 min.
 
 ## GB10 results, steps 1–2 (committed)
 
@@ -93,9 +186,9 @@ they get replaced by the v2 M4 rounds.
 foreground heavy tools, and the foreground is busy 84–100% of the time. That is expected for the
 endpoint of the curve, but in v2 it will still sit near zero background work.
 
-## Sample size
+## Sample size (v1 note, now handled)
 
-Round-to-round noise is small (M4 fg slowdown within about ±3% across rounds). But every run uses
-`--seed 0`, so every number comes from the same 2 foreground requests and the same background set.
-For the report, one or two extra seeds (`--seed 1/2`, e.g. tags `fg2-s1`, `fg2-s2`) would help more
-than more rounds of seed 0. I can add a seed-1 round on the GB10 after `fg2.sh` if you agree.
+The v1 M4 and GB10 rounds all used `--seed 0`, so every number came from the same 2 foreground
+requests. v2 uses a different seed per round, which covers this. Since the M4 round-to-round
+noise was small (fg slowdown within about ±3%), one run per seed is enough for the foreground
+numbers. Background work is noisier per run.
