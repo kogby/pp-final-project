@@ -139,9 +139,14 @@ async def measure(url: str, b: int, tools: list[str], warm: float, base: float,
         t0 = time.perf_counter()
         p, _ = await asyncio.to_thread(run, name, pins, k)
         t1 = time.perf_counter()
+        # Decode alone again right after: on a fanless laptop decode runs fast for a few
+        # seconds after the idle tool-alone run, so the window before the tool is biased.
+        await asyncio.sleep(base)
+        r_after = hogs.rate(t1, time.perf_counter())
         rows.append({"tool": name, "batch": b, "pin": pins.get(name, ""), "tool_wall_s": p.wall_s,
                      "tool_wall_paired_alone_s": alone.wall_s,
-                     "decode_tps_alone": r_alone, "decode_tps_with_tool": hogs.rate(t0, t1)})
+                     "decode_tps_alone": r_after, "decode_tps_alone_before": r_alone,
+                     "decode_tps_with_tool": hogs.rate(t0, t1)})
         print(rows[-1], flush=True)
     hogs.stop = True
     await task
