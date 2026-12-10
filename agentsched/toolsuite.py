@@ -29,6 +29,8 @@ KERNELS = Path(__file__).parent / "kernels"
 BIN = WS / "bin"
 NCPU = os.cpu_count() or 4
 PY = sys.executable
+# C++ compiler for the `compile` tool: clang++ where present (M4), else g++ (GB10 has only gcc)
+CXX = os.environ.get("CXX") or shutil.which("clang++") or "g++"
 
 LLAMA = WS / "llama.cpp"
 PYREPO = WS / "more-itertools"
@@ -69,7 +71,7 @@ def _tools() -> dict[str, Tool]:
         *[Tool(f"stream-{t}", "synthetic", (str(BIN / "stream"), str(t), "256", "{n}"), n=1500)
           for t in (1, 2, 4)],
         Tool("grep", "read", ("rg", "-c", "--no-messages", "ggml_tensor|llama_", "."), LLAMA),
-        Tool("compile", "shell", ("clang++", "-std=c++17", "-O2", *inc, "-c",
+        Tool("compile", "shell", (CXX, "-std=c++17", "-O2", *inc, "-c",
                                   "src/llama-model.cpp", "-o", "/dev/null"), LLAMA),
         Tool("build", "shell", ("cmake", "--build", "build", "-j", str(NCPU), "--target", "llama"),
              LLAMA, reset=("cmake", "--build", "build", "--target", "clean")),
@@ -146,7 +148,7 @@ def setup() -> None:
     if not PYREPO.exists():
         subprocess.run(["git", "clone", "--depth", "1",
                         "https://github.com/more-itertools/more-itertools", str(PYREPO)], check=True)
-    missing = [t for t in ("rg", "clang++", "cmake") if shutil.which(t) is None]
+    missing = [t for t in ("rg", CXX, "cmake") if shutil.which(t) is None]
     if missing:
         print("missing on PATH:", missing)
 
