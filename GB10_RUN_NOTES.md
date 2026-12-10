@@ -6,10 +6,11 @@ Reply to `GB10_HANDOFF.md`. Times are Taiwan time (UTC+8).
 
 - `fg.sh` v1 ran to completion, 14:05–16:58 (2 h 53 min, no step failed). v2 was pushed at 16:48,
   while the v1 run was still going, so the v1 foreground rounds ran with the old policies.
-- **Committed** (as the v2 handoff asks): `results/tool_vs_llm/NVIDIA-GB10{,-real}`,
-  `results/chunk_overhead/NVIDIA-GB10`, `results/power_check/NVIDIA-GB10`.
-- **Not committed:** the v1 foreground rounds (`NVIDIA-GB10-fg-{r0,r1,r2,bg7}`). They are still
-  on the GB10 and on my Mac if you want the naive numbers below.
+- **Committed:** `results/tool_vs_llm/NVIDIA-GB10{,-real}`, `results/chunk_overhead/NVIDIA-GB10`,
+  `results/power_check/NVIDIA-GB10`, and also the v1 foreground rounds
+  (`results/foreground/NVIDIA-GB10-fg-{r0,r1,r2,bg7}`, `NVIDIA-GB10-frontier`). They use the old
+  policies, so they are a record of the starvation, not frontier data; v2 writes to `fg2-*`, so
+  nothing collides.
 - **`fg2.sh` (v2) not started yet.**
 
 ## Deviation: no clang++ on the GB10
@@ -56,7 +57,7 @@ With 1 server thread the synthetic numbers are about the same (decode: pandas-sm
   (3 streams); 8-token chunks 0.978 / 0.903. That is a bit more than the M4's 2–7% for 8-token
   chunks, so background-work numbers could be understated by up to ~10% at 3 streams.
 
-## v1 foreground rounds on the GB10 (not committed)
+## v1 foreground rounds on the GB10 (old policies)
 
 They confirm the starvation on a second machine. Background heavy tools completed:
 
