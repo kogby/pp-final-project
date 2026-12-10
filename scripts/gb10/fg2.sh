@@ -12,13 +12,15 @@ if ss -ltn | grep -q ":$AGENTSCHED_PORT "; then
 fi
 snap() { echo "== $1 $(date)"; uptime; ps -eo user,pcpu,comm --sort=-pcpu | head -4; }
 
-# 1. Latency/throughput frontier, 3 paired rounds with rotated order (~40 min each)
+# 1. Latency/throughput frontier, 3 paired rounds with rotated order (~40 min each).
+#    Each round replays a different request sample (--seed = round); every policy is
+#    compared with naive and alone on the same sample, so rounds stay comparable.
 P=(naive fg-lane fg-busy-50 fg-busy-25 fg-gang-50 fg-lane-protect)
 FG="--fg-reqs 2 --ctx 4096 --max-out 192 --max-tool-s 30 --gap-cap 10"
 for r in 0 1 2; do
   snap "fg2 round $r"
   order=("${P[@]:$r}" "${P[@]:0:$r}")
-  "$PY" experiments/foreground.py --bg 3 $FG --policies "${order[@]}" --tag "fg2-r$r" \
+  "$PY" experiments/foreground.py --bg 3 $FG --policies "${order[@]}" --seed "$r" --tag "fg2-r$r" \
     || echo "FAILED fg2-r$r"
 done
 # 2. Running a bandwidth-heavy tool on fewer threads (same work) next to decode:

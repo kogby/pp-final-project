@@ -15,7 +15,7 @@ git commit -m "GB10 tool-vs-LLM, chunk overhead and power runs" && git pull --re
 
 (Don't commit `results/foreground/NVIDIA-GB10-fg-*`; delete them.)
 
-## Run v2 (about 3 h, no root)
+## Run v2 (about 3–3.5 h, no root)
 
 ```bash
 git pull
@@ -33,6 +33,8 @@ git add results/foreground results/interference && git commit -m "GB10 foregroun
 
 ## What changed
 
+- **`compile` uses g++ where clang++ is missing** (`$CXX` overrides), so step 3 runs on the GB10.
+
 - **No background tool holding.** All `fg-*` variants only limit background *GPU* work
   while the foreground runs a heavy tool; background CPU tools always run.
   `fg-lane-hold` is gone; `fg-lane` is LLM priority only.
@@ -45,7 +47,7 @@ git add results/foreground results/interference && git commit -m "GB10 foregroun
 
 | step | script | time | question |
 |---|---|---|---|
-| 1 | `experiments/foreground.py --bg 3`, 3 rounds | ~2 h | Latency/throughput trade-off, same settings and requests as the M4 |
+| 1 | `experiments/foreground.py --bg 3`, 3 rounds, `--seed` 0/1/2 | ~2 h | Latency/throughput trade-off, same settings and requests as the M4; each round a different request sample |
 | 2 | `experiments/interference.py --tools stream stream-4 stream-2 stream-1 --tag threadcap` | ~25 min | Running the bandwidth kernel on fewer threads (same work) next to decode: does limiting its share raise combined progress? |
 | 3 | `experiments/interference.py --tools grep compile build test --tag real` | ~25 min | Real-tool profiles in both directions: how much each tool is slowed and how much it slows decode |
 
