@@ -10,7 +10,9 @@ We record the decode rate with no tool, then run each tool and record
 Rounds are the outer loop (round, then batch, then tool), so drift spreads across
 rounds. --pin TOOL=CPU runs that tool under `taskset -c CPU` (Linux only), so on
 big.LITTLE chips like GB10 its alone and under-decode runs use the same core type.
-Writes results/interference/<host>/cards.csv (one row per round and cell),
+Tools shorter than MIN_S (rg) repeat back to back, and `build` is cleaned before each
+run, so every measurement does the same work and spans several decode samples.
+Writes results/interference/<host>[-tag]/cards.csv (one row per round and cell),
 cards_summary.csv (median, min, max per tool and batch) and a figure.
 """
 
@@ -21,14 +23,16 @@ import asyncio
 import platform
 import shutil
 import statistics
+import subprocess
 import time
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
 
 from agentsched.llm import Client, server
 from agentsched.plot import SERIES, plt, save
-from agentsched.profile import host, profile
+from agentsched.profile import Profile, host, profile
 from agentsched.toolsuite import TOOLS
 from agentsched.traces import ROOT
 
@@ -45,6 +49,23 @@ def parse_pins(specs: list[str]) -> dict[str, int]:
             raise ValueError(f"--pin wants TOOL=CPU with a known tool, got {s!r}")
         pins[name] = int(cpu)
     return pins
+
+
+MIN_S = 4.0     # short tools (rg) repeat until one measurement lasts at least this long
+
+
+def run(name: str, pins: dict[str, int], k: int | None = None) -> tuple[Profile, int]:
+    """Run a tool k times back to back (k=None: until MIN_S has passed), resetting it
+    before each run (cmake clean, so every build does the same work). Returns a Profile
+    of the tool runs only (wall summed, cores and RSS from the longest run) and k."""
+    t = TOOLS[name]
+    runs: list[Profile] = []
+    while (len(runs) < k) if k is not None else (sum(p.wall_s for p in runs) < MIN_S):
+        if t.reset:
+            subprocess.run(t.reset, cwd=t.cwd, capture_output=True)
+        runs.append(profile(argv(name, pins), t.cwd))
+    top = max(runs, key=lambda p: p.wall_s)
+    return replace(top, wall_s=sum(p.wall_s for p in runs)), len(runs)
 
 
 def argv(name: str, pins: dict[str, int]) -> list[str]:
@@ -106,18 +127,17 @@ async def measure(url: str, b: int, tools: list[str], warm: float, base: float,
     await asyncio.sleep(warm)
     rows = []
     for name in tools:
-        t = TOOLS[name]
         # Paired in time: tool alone, decode alone, tool + decode. Drift
         # (thermal throttling on fanless laptops) then cancels in the ratios.
         await hogs.pause()
-        alone = await asyncio.to_thread(profile, argv(name, pins), t.cwd)
+        alone, k = await asyncio.to_thread(run, name, pins)
         hogs.go.set()
         await asyncio.sleep(1)
         b0 = time.perf_counter()
         await asyncio.sleep(base)
         r_alone = hogs.rate(b0, time.perf_counter())
         t0 = time.perf_counter()
-        p = await asyncio.to_thread(profile, argv(name, pins), t.cwd)
+        p, _ = await asyncio.to_thread(run, name, pins, k)
         t1 = time.perf_counter()
         rows.append({"tool": name, "batch": b, "pin": pins.get(name, ""), "tool_wall_s": p.wall_s,
                      "tool_wall_paired_alone_s": alone.wall_s,
@@ -187,8 +207,7 @@ def main() -> None:
 
     alone = {}
     for name in a.tools:
-        t = TOOLS[name]
-        ps = [profile(argv(name, pins), cwd=t.cwd) for _ in range(a.reps)]
+        ps = [run(name, pins)[0] for _ in range(a.reps)]
         alone[name] = {"tool_wall_alone_s": statistics.median(p.wall_s for p in ps),
                        "cores": statistics.median(p.cores for p in ps),
                        "peak_rss_mb": max(p.peak_rss_mb for p in ps)}
