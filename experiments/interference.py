@@ -10,8 +10,9 @@ We record the decode rate with no tool, then run each tool and record
 Rounds are the outer loop (round, then batch, then tool), so drift spreads across
 rounds. --pin TOOL=CPU runs that tool under `taskset -c CPU` (Linux only), so on
 big.LITTLE chips like GB10 its alone and under-decode runs use the same core type.
-Tools shorter than MIN_S (rg) repeat back to back, and `build` is cleaned before each
-run, so every measurement does the same work and spans several decode samples.
+Tools shorter than MIN_S (rg) repeat back to back in one shell loop, and `build` is
+cleaned before each run, so every measurement does the same work and spans several
+decode samples.
 Writes results/interference/<host>[-tag]/cards.csv (one row per round and cell),
 cards_summary.csv (median, min, max per tool and batch) and a figure.
 """
@@ -20,7 +21,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import platform
+import resource
 import shutil
 import statistics
 import subprocess
@@ -55,17 +58,41 @@ MIN_S = 4.0     # short tools (rg) repeat until one measurement lasts at least t
 
 
 def run(name: str, pins: dict[str, int], k: int | None = None) -> tuple[Profile, int]:
-    """Run a tool k times back to back (k=None: until MIN_S has passed), resetting it
+    """Run a tool k times back to back (k=None: enough runs to last MIN_S), resetting it
     before each run (cmake clean, so every build does the same work). Returns a Profile
-    of the tool runs only (wall summed, cores and RSS from the longest run) and k."""
+    of the tool runs only and k.
+
+    profile() polls every 50 ms, so a single run reads at least ~55 ms: rg takes ~15 ms on
+    GB10 and would read ~4x too long, hiding its slowdown and diluting decode's. Short
+    tools without a reset therefore repeat inside one sh loop under a single profile()."""
     t = TOOLS[name]
-    runs: list[Profile] = []
-    while (len(runs) < k) if k is not None else (sum(p.wall_s for p in runs) < MIN_S):
+    cmd = argv(name, pins)
+
+    def once() -> Profile:
         if t.reset:
             subprocess.run(t.reset, cwd=t.cwd, capture_output=True)
-        runs.append(profile(argv(name, pins), t.cwd))
-    top = max(runs, key=lambda p: p.wall_s)
-    return replace(top, wall_s=sum(p.wall_s for p in runs)), len(runs)
+        return profile(cmd, t.cwd)
+
+    if k is None:
+        p = once()
+        if p.wall_s >= MIN_S:
+            return p, 1
+        if t.reset:
+            subprocess.run(t.reset, cwd=t.cwd, capture_output=True)
+        t0 = time.perf_counter()        # size k from a run timed without polling
+        subprocess.run(cmd, cwd=t.cwd, capture_output=True)
+        k = math.ceil(MIN_S / (time.perf_counter() - t0))
+    if k == 1 or t.reset:
+        runs = [once() for _ in range(k)]
+        top = max(runs, key=lambda p: p.wall_s)
+        return replace(top, wall_s=sum(p.wall_s for p in runs)), k
+    # psutil misses most ~15 ms children, so take CPU time from the reaped loop instead.
+    c0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    p = profile(["sh", "-c", 'for _ in $(seq "$0"); do "$@" >/dev/null 2>&1; done',
+                 str(k), *cmd], t.cwd)
+    c1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu = (c1.ru_utime - c0.ru_utime) + (c1.ru_stime - c0.ru_stime)
+    return replace(p, cpu_s=cpu, cores=cpu / p.wall_s), k
 
 
 def argv(name: str, pins: dict[str, int]) -> list[str]:
