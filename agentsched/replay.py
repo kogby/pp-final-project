@@ -520,12 +520,6 @@ class Gate(Policy):
         self._wake()
 
 
-def gate(spec: str) -> Gate:
-    """'gate-L-T': at most L agents in LLM steps and T heavy tools at once."""
-    _, l, t = spec.split("-")
-    return Gate(int(l), int(t))
-
-
 POLICIES = {"naive": Policy, "stagger": Stagger, "selective": Selective,
             **{v: (lambda v=v: foreground(v)) for v in FG_VARIANTS},
             **{f"gate-{l}-{t}": (lambda l=l, t=t: Gate(l, t)) for l in (1, 2, 3, 4) for t in (1, 2, 4)}}

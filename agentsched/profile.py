@@ -11,7 +11,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 
 import psutil
@@ -25,9 +25,6 @@ class Profile:
     peak_rss_mb: float
     returncode: int
 
-    def as_dict(self) -> dict:
-        return asdict(self)
-
 
 def host() -> str:
     """Short machine tag used to separate results from different hardware."""
@@ -40,27 +37,6 @@ def host() -> str:
         chip = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
                               capture_output=True, text=True).stdout.strip().split("\n")[0]
     return (chip or platform.node()).replace(" ", "-")
-
-
-def vm_counters() -> dict[str, int]:
-    """Cumulative paging counters: pages swapped/paged out and major faults (OS-specific)."""
-    import platform
-    out: dict[str, int] = {}
-    if platform.system() == "Darwin":
-        txt = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
-        for line in txt.splitlines():
-            k, _, v = line.partition(":")
-            if k.strip() in ("Pageouts", "Swapouts", "Swapins", "Compressions"):
-                out[k.strip().lower()] = int(v.strip().rstrip("."))
-    else:
-        try:
-            for line in open("/proc/vmstat"):
-                k, v = line.split()
-                if k in ("pswpout", "pswpin", "pgmajfault"):
-                    out[k] = int(v)
-        except OSError:
-            pass
-    return out
 
 
 def _tree(p: psutil.Process) -> list[psutil.Process]:
