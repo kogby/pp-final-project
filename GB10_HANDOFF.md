@@ -1,6 +1,6 @@
 # GB10 handoff: foreground/background runs
 
-One script, about 1.5 h, no root needed. It repeats on the GB10 the M4 study that the
+One script, about 2 h, no root needed. It repeats on the GB10 the M4 study that the
 report's scheduling section rests on, so we can say whether the effect and the fix carry
 over to a machine with a separate power budget and active cooling.
 
@@ -19,16 +19,18 @@ Before starting, make sure nobody else is using the GPU (`nvidia-smi`) and the p
 
 ```bash
 $PY experiments/frontier.py NVIDIA-GB10 fg       # writes results/foreground/NVIDIA-GB10-frontier/
-git add results/tool_vs_llm results/power_check results/foreground && git commit -m "GB10 foreground runs" && git push
+git add results/tool_vs_llm results/chunk_overhead results/power_check results/foreground && git commit -m "GB10 foreground runs" && git push
 ```
 
-If you only have time for part of it, steps 1 and 3 matter most.
+If you only have time for part of it, steps 1, 1b and 3 matter most.
 
 ## What it runs
 
 | step | script | time | question |
 |---|---|---|---|
 | 1 | `experiments/tool_vs_llm.py` | ~10 min | How much does background decode or prefill slow `spin`, `pandas-small` and `stream`? |
+| 1b | `experiments/tool_vs_llm.py --tools grep compile build test --tag real` | ~20 min | The same for real programs (rg, clang++, cmake build, pytest); runs `toolsuite setup` first, which clones llama.cpp and more-itertools into `data/workspace/` |
+| 1c | `experiments/chunk_overhead.py` | ~3 min | How much decoding in 8- or 32-token chunks costs vs one request |
 | 2 | `experiments/power_check.py` | ~2 min | Do CPU clocks drop while the GPU works? (cpufreq, temperature, `nvidia-smi` power) |
 | 3 | `experiments/foreground.py --bg 3`, 3 rounds | ~45 min | The latency/throughput frontier, same settings as the M4 |
 | 4 | `experiments/foreground.py --bg 7`, 1 round | ~25 min | Does it hold with more background agents? |

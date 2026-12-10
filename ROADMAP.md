@@ -67,8 +67,8 @@ The Dec 4 single round is kept as `cards_dec4_single.csv`.
       `pandas-small` 0.33 s per unit on M5 Pro, all units in one process. Before, every
       call ran at least one 5 s (spin, stream) or 2.6 s (pandas) run, so a 0.08 s trace call
       replayed as 5 s, and spin/stream never stretched under contention
-- [ ] Real-program tools (`grep`, `compile`, `build`, `test`) need `toolsuite setup`, which
-      clones llama.cpp and more-itertools into `data/workspace/` (not yet run)
+- [x] Real-program tools (`grep`, `compile`, `build`, `test`; `toolsuite setup` clones llama.cpp
+      and more-itertools into `data/workspace/`): M4 slowdowns under LLM load in Phase 7
 
 Bandwidth note (M4, 120 GB/s peak): one CPU thread running a STREAM triad reaches 78 GB/s,
 ten threads 91 GB/s. A single CPU tool can take most of the bandwidth decode needs.
@@ -207,11 +207,21 @@ Settings where a scheduler has real room:
   - Capping the GPU's measured busy fraction moves smoothly along the curve; capping only
     when work may start saturates at ~1.6x. Letting one background agent run (k1) loses
     the protection entirely.
-  - Open: a policy above the curve. `fg-gang-*` (batch the throttled background decode)
-    is implemented but its M4 run was spoiled by a stuck BTLEServer; rerun it.
+  - Ganged bursts (`fg-gang-50`: throttled background decode runs as one batch) give more
+    background work at the same foreground slowdown (median 54% vs 41% for fg-busy-50, 3
+    paired rounds, +1 to +18 points per round); at 25% there is nothing to batch. A modest gain.
+  - Real programs suffer as much or more (`tool_vs_llm.py --tag real`, solo -> under decode /
+    prefill): cmake build 17.8 s -> 3.23x / 2.63x, pytest 2.24x / 1.71x, clang++ 1.72x / 1.66x,
+    rg 1.37x / 1.24x. So the synthetic stand-ins understate the effect, if anything.
+  - Heat explains why short tests show less (`experiments/heat_check.py`): spin under continuous
+    prefill is 1.66x in the first two minutes, ~2.0x from minute 3 on, and back to 1.04x after.
+  - Chunked decode is cheap (`experiments/chunk_overhead.py`): 32-token chunks cost 0–4% of
+    decode throughput, 8-token chunks 2–7%, so background-work numbers are understated by at most ~7%.
 - [ ] Same study on the GB10 (`scripts/gb10/fg.sh`, see `GB10_HANDOFF.md`). The GB10 cards
       suggest the conflict there is memory bandwidth (pandas, stream), not clocks (spin).
-- [ ] Longer heat test: cool-start power_check shows 1.1–1.35x tool slowdown, long replays 2–2.5x.
+- [x] Ideal at N = 1 (GB10 N sweep): Naive/Stagger/Selective slowdown 0.993–1.000 vs Solo.
+- Not pursued: core placement (on the GB10 the conflict is bandwidth, which placement does not
+  change); M5 Pro runs (no access).
 
 Removed: the fluid simulator (`agentsched/sim.py`, `experiments/sim_policies.py`) is
 superseded by hardware runs, and `experiments/capacity.py` was never run.
