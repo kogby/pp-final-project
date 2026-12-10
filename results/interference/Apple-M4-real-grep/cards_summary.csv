@@ -1,0 +1,3 @@
+tool,batch,rounds,decode_tps_alone_median,tool_slowdown_median,tool_slowdown_min,tool_slowdown_max,decode_slowdown_median,decode_slowdown_min,decode_slowdown_max
+grep,1,3,18.349,1.236,1.029,1.359,1.113,1.041,1.196
+grep,4,3,34.846,1.317,1.299,1.432,1.048,0.862,1.121
