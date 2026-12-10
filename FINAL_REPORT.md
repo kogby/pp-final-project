@@ -143,9 +143,24 @@ Each step motivates the next one.
   - **Robustness:** tau of 1 / 2 / 4 s makes no difference. Transfer stalls take 4–84 s per run,
     under 10% of makespan.
 - **Recovered gap (the proposal's metric, with Ideal = enough memory for every agent):**
-  - Defined as (resident − tool) / (resident − all resident).
-  - **Pending:** `e3-ref-s0`, running now.
-  - A preliminary estimate from `e3-s4`, which used different requests: 87% at N = 4.
+  - Defined as (S = 2 resident − S = 2 offload) / (S = 2 resident − all resident), on p95.
+  - **Reference run:** `e3-ref-s0` (Dec 11) has the same 12 requests as `e3-tool120`, with S = 6
+    so every agent stays resident. Its solo times match Dec 7 within 3% for 11 of 12 requests
+    (one tool-heavy request is 16% faster).
+
+    | N | S=2 resident p95 | all resident p95 | tool p95 | recovered (tool) | drop / lru / oracle |
+    |---|---|---|---|---|---|
+    | 4 | 459 s | 291 s | 305 s | 92% | 92% / 97% / 96% |
+    | 6 | 635 s | 378 s | 362 s | 106% | 95% / 102% / 111% |
+
+  - **Throughput at N = 6:** tool 1.10 req/min against 1.06 for all resident, and makespan
+    655 s against 679 s. So with 2 slots and offload, six agents finish as fast as with
+    memory for all six. The 4% edge is within the 1–5% run-to-run spread, so the report should
+    say "matches", not "beats".
+  - **Why it can match:** decode bandwidth (R2). Six 32k agents decoding together run at
+    15.4 tok/s each, against about 27 with two slots. Waiting for a slot costs about as much as
+    sharing bandwidth with all six, so a small slot pool with offload loses little. This ties
+    R5 back to R2.
 - **Why offload does not care about the human-approval confound:** recorded shell time
   includes humans approving calls. The KV is idle either way.
 - **Source:** `results/offload/NVIDIA-GB10/e1.png`, `results/scaling/GB10_E3_summary.csv`,
@@ -242,8 +257,8 @@ Main figures for the report and the poster:
 - **Recover ≥ 50% of the Naive–Ideal p95 gap at N ≥ 8: not met** by time-shifting policies
   (Selective recovers 0%).
   - The reason is R4: Ideal assumes every agent has the bandwidth to itself.
-  - With Ideal defined as "enough memory for every agent", offload recovers most of the
-    capacity gap (R5, pending the reference run).
+  - With Ideal defined as "enough memory for every agent", offload recovers 92% of the p95 gap
+    at N = 4 and all of it at N = 6 (R5, seed 0; the seed 1/2 repeats are running).
 - **Match Stagger's p95 with ≥ 20% more throughput: partly met.** Selective has 13–15% more
   throughput, with better p95.
 - **Two platforms, same engine:** the GB10 is complete. The Mac side is split across two
@@ -255,7 +270,7 @@ Main figures for the report and the poster:
 
 | experiment | machine | status |
 |---|---|---|
-| E3 reference, S = 6, seed 0 (`e3-ref-s0`) | GB10 | running (Dec 11 02:31, Taiwan time) |
+| E3 reference, S = 6, seed 0 (`e3-ref-s0`) | GB10 | done (Dec 11 02:31–03:28, Taiwan time) |
 | E3 repeats, S = 2, N = 4/6, resident/drop/tool, seeds 1 and 2 (`e3-rep-s1/s2`) | GB10 | queued after the reference |
 | E3 references, S = 6, seeds 1 and 2 (`e3-ref-s1/s2`) | GB10 | queued last; can be dropped if late |
 | Foreground v2, seeds 0/1/2 | M4 | **needed** (Ethan) |
