@@ -14,6 +14,13 @@ uv sync --extra dev                         # or your existing .venv; PY is set 
 tail -f logs/fg.log                         # ends with FG_DONE; any step that fails prints FAILED
 ```
 
+**Already ran an earlier `fg.sh`?** Run only the steps added since (1b, 1c; about 25 min):
+
+```bash
+(setsid nohup scripts/gb10/fg_extra.sh > logs/fg_extra.log 2>&1 < /dev/null &)
+tail -f logs/fg_extra.log                   # ends with EXTRA_DONE
+```
+
 Before starting, make sure nobody else is using the GPU (`nvidia-smi`) and the port is free
 (the script checks the port). Afterwards:
 
