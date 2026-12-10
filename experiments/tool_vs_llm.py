@@ -1,6 +1,8 @@
 """How much does LLM work slow a CPU tool, and through which resource?
 
     caffeinate -i uv run experiments/tool_vs_llm.py --threads 4 1
+    caffeinate -i uv run experiments/tool_vs_llm.py --threads 4 --tools grep compile build test \
+        --tag real          # real programs (needs `python -m agentsched.toolsuite setup`)
 
 Times each tool alone, then while one background client keeps the server busy with
   decode   long generations from a short prompt (bandwidth-bound GPU work)
@@ -68,8 +70,9 @@ def main() -> None:
     ap.add_argument("--tools", nargs="+", default=["spin", "pandas-small", "stream"])
     ap.add_argument("--seconds", type=float, default=4.0, help="target solo duration per tool run")
     ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--tag", default="")
     a = ap.parse_args()
-    out = ROOT / "results/tool_vs_llm" / host()
+    out = ROOT / "results/tool_vs_llm" / (host() + (f"-{a.tag}" if a.tag else ""))
     out.mkdir(parents=True, exist_ok=True)
     cost = calibrate(set(a.tools))
     units = {t: max(1, round((a.seconds - cost[t].s0) / cost[t].u)) for t in a.tools}
