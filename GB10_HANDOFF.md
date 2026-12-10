@@ -1,5 +1,18 @@
 # GB10 handoff: foreground/background runs (v2)
 
+## Latest: rerun only the real-tool profiles (~25 min)
+
+`fg2.sh` step 3 had two bugs in `interference.py`: `build` was never cleaned (a no-op after
+the first run) and `grep` ran once for 0.06 s (no decode samples). Both are fixed, so:
+
+```bash
+git pull && source scripts/gb10/env.sh
+rm -rf results/interference/NVIDIA-GB10-real
+(setsid nohup "$PY" experiments/interference.py --tools grep compile build test --batch 1 4 \
+   --rounds 3 --tag real > logs/real2.log 2>&1 < /dev/null &)
+# then: git add results/interference/NVIDIA-GB10-real && git commit -m "GB10 real-tool profiles, fixed" && git push
+```
+
 ## Stop the old run, keep its first half
 
 The `fg-*` policies in `fg.sh` held background CPU tools for as long as the foreground was
