@@ -173,6 +173,7 @@ def main() -> None:
     ap.add_argument("--rounds", type=int, default=1, help="repeats of every (batch, tool) cell")
     ap.add_argument("--pin", action="append", default=[], metavar="TOOL=CPU",
                     help="run TOOL under taskset -c CPU (Linux; repeatable)")
+    ap.add_argument("--tag", default="", help="write to results/interference/<host>-<tag>")
     a = ap.parse_args()
     try:
         pins = parse_pins(a.pin)
@@ -181,7 +182,7 @@ def main() -> None:
     if pins and (platform.system() != "Linux" or shutil.which("taskset") is None):
         ap.error("--pin needs Linux taskset")
 
-    out = ROOT / "results/interference" / host()
+    out = ROOT / "results/interference" / (host() + (f"-{a.tag}" if a.tag else ""))
     out.mkdir(parents=True, exist_ok=True)
 
     alone = {}

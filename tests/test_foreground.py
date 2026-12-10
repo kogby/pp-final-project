@@ -246,3 +246,9 @@ def test_gang_knob():
         assert time.monotonic() - t0 > 0.08
 
     asyncio.run(go())
+
+
+def test_variants_do_not_hold_background_tools():
+    # An unbounded hold starves the background when the foreground is always busy.
+    from agentsched.replay import FG_VARIANTS, foreground
+    assert all(not foreground(v).suspend for v in FG_VARIANTS)

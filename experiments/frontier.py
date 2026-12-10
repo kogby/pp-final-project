@@ -1,11 +1,11 @@
 """Combine paired foreground rounds into one latency/throughput frontier.
 
-    uv run experiments/frontier.py Apple-M4 knob duty busy      # M4 rounds
-    uv run experiments/frontier.py NVIDIA-GB10 fg                # GB10 rounds (bg 3)
+    uv run experiments/frontier.py Apple-M4 fg2                 # M4 rounds
+    uv run experiments/frontier.py NVIDIA-GB10 fg2              # GB10 rounds (bg 3)
 
 Reads results/foreground/<host>-<tag>-r<k>/summary.csv for each tag. Each round's
-background work is normalized by that round's naive run, so drift between rounds cancels.
-Writes results/foreground/<host>-frontier/{frontier.csv, frontier.png}.
+background (and total) work is normalized by that round's naive run, so drift between
+rounds cancels. Writes results/foreground/<host>-frontier-<tags>/{frontier.csv, frontier.png}.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ def main() -> None:
     host, tags = sys.argv[1], sys.argv[2:]
     base = ROOT / "results/foreground"
     pts: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    tot: dict[str, list[float]] = defaultdict(list)
     for tag in tags:
         for f in sorted(base.glob(f"{host}-{tag}-r[0-9]/summary.csv")):
             d = pd.read_csv(f).set_index("policy")
@@ -36,10 +37,14 @@ def main() -> None:
             nb = d.loc["naive", "bg_work_per_s"]
             for p, x in d.drop(index="alone", errors="ignore").iterrows():
                 pts[p].append((x.fg_slowdown, x.bg_work_per_s / nb))
-    out = base / f"{host}-frontier"
+                if "total_work_per_s" in d:
+                    tot[p].append(x.total_work_per_s / d.loc["naive", "total_work_per_s"])
+    out = base / f"{host}-frontier-{'-'.join(tags)}"
     out.mkdir(exist_ok=True)
     rows = [{"policy": p, "runs": len(v), "fg_slowdown_median": median(a for a, _ in v),
-             "bg_work_vs_naive_median": median(b for _, b in v)} for p, v in pts.items()]
+             "bg_work_vs_naive_median": median(b for _, b in v),
+             "total_work_vs_naive_median": median(tot[p]) if tot[p] else None}
+            for p, v in pts.items()]
     t = pd.DataFrame(rows).sort_values("fg_slowdown_median", ascending=False)
     t.round(3).to_csv(out / "frontier.csv", index=False)
     print(t.round(3).to_string(index=False))

@@ -1,19 +1,15 @@
 """One interactive agent plus background agents: how much background work is free?
 
-    caffeinate -i uv run experiments/foreground.py --bg 3 --policies naive fg-lane-hold fg-busy-25
+    caffeinate -i uv run experiments/foreground.py --bg 3 --policies naive fg-lane fg-busy-25
 
 A developer waits on one foreground agent while background agents (subagents, CI
 fixers, batch refactors) use the machine. Throughput favors running everything at
-once, but the foreground's latency is what the developer feels. Policies
-(agentsched.replay.Foreground) trade background progress for foreground latency:
-  naive       everything runs at once
-  fg-suspend  hold background bandwidth-heavy tools while the foreground generates
-  fg-protect  fg-suspend, and no background decode while the foreground runs a
-              decode-sensitive tool
-  fg-prio     background agents leave the decode batch while the foreground generates
-  fg-all      all of the above
+once, but the foreground's latency is what the developer feels. Policies are the
+agentsched.replay.foreground() variants: all give the foreground LLM priority and differ
+in how much background LLM work may run while the foreground runs a heavy tool.
 The foreground replays the same session alone first (its latency baseline and the
-solo token rates used to count background work in solo-seconds).
+solo token rates used to count work in solo-seconds). Requests are picked with the M4
+rates on every machine, so all machines replay the same requests.
 Writes results/foreground/<host>[-tag]/{summary.csv, log_<policy>_bg<k>.csv, frontier.png}.
 """
 
@@ -30,9 +26,18 @@ from agentsched import workloads
 from agentsched.llm import server
 from agentsched.plot import SERIES, plt, save
 from agentsched.profile import host
-from agentsched.replay import POLICIES, TOOLMIX, Policy, Shape, build_requests, replay
+from agentsched.replay import (HEAVY_TOOLS, POLICIES, TOOLMIX, Policy, Shape, build_requests,
+                               replay)
 from agentsched.toolsuite import calibrate
 from agentsched.traces import ROOT, load_steps
+
+
+def work_s(log: pd.DataFrame, rates: dict) -> float:
+    """Completed work in solo-seconds: tokens at solo rates plus recorded tool time."""
+    llm = log[log.kind.isin(["prefill", "decode"])]
+    tools = log[log.kind == "tool"]
+    return (llm.n_prefill.sum() / rates["prefill_tps"] + llm.n_decode.sum() / rates["decode_tps"]
+            + (tools.dur_s.sum() if "dur_s" in tools else 0.0))
 
 
 def fg_bg_summary(log: pd.DataFrame, rates: dict) -> dict:
@@ -40,12 +45,12 @@ def fg_bg_summary(log: pd.DataFrame, rates: dict) -> dict:
     lat = req.t1 - req.t0
     span = req.t1.max()
     bg = log[log.agent != 0]
-    llm = bg[bg.kind.isin(["prefill", "decode"])]
+    fg_work, bg_work = work_s(log[log.agent == 0], rates), work_s(bg, rates)
     tools = bg[bg.kind == "tool"]
-    work = (llm.n_prefill.sum() / rates["prefill_tps"] + llm.n_decode.sum() / rates["decode_tps"]
-            + (tools.dur_s.sum() if "dur_s" in tools else 0.0))
     return {"fg_requests": len(req), "fg_latency_mean_s": lat.mean(), "fg_latency_max_s": lat.max(),
-            "fg_span_s": span, "bg_work_s": work, "bg_work_per_s": work / span,
+            "fg_span_s": span, "bg_work_s": bg_work, "bg_work_per_s": bg_work / span,
+            "total_work_per_s": (fg_work + bg_work) / span,
+            "bg_heavy_tools_done": int(tools.tool.isin(HEAVY_TOOLS).sum()),
             "bg_requests_done": int(((log.kind == "request") & (log.agent != 0)).sum())}
 
 
@@ -73,7 +78,7 @@ def figure(d: pd.DataFrame, path) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bg", type=int, nargs="+", default=[3])
-    ap.add_argument("--policies", nargs="+", default=["naive", "fg-lane-hold", "fg-protect-prefill", "fg-busy-50", "fg-busy-25",
+    ap.add_argument("--policies", nargs="+", default=["naive", "fg-lane", "fg-busy-50", "fg-busy-25", "fg-gang-50",
                              "fg-lane-protect"])
     ap.add_argument("--fg-reqs", type=int, default=3)
     ap.add_argument("--fg-where", default="stratum == 'balanced' and steps <= 15")
@@ -89,9 +94,8 @@ def main() -> None:
 
     out = ROOT / "results/foreground" / (host() + (f"-{a.tag}" if a.tag else ""))
     out.mkdir(parents=True, exist_ok=True)
-    speed = workloads.M4 if host().startswith("Apple") else workloads.GB10
     steps = load_steps()
-    feats = workloads.features(steps, speed)
+    feats = workloads.features(steps, workloads.M4)   # same requests on every machine
     fg_ids = workloads.sample(feats, a.fg_reqs, a.fg_where, a.seed)
     bg_ids = workloads.sample(feats, 2 * max(a.bg), a.bg_where, a.seed + 1, by_time=True)
     shape = Shape(ctx_cap=a.ctx, max_tool_s=a.max_tool_s, max_out=a.max_out,

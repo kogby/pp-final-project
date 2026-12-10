@@ -228,7 +228,8 @@ class Foreground(Policy):
     prio        while the foreground is in an LLM step, background agents do not
                 start new decode chunks (they leave the batch)
     suspend     while the foreground generates, background tools in `hold` are
-                paused: new ones wait to start, running ones get SIGSTOP
+                paused: new ones wait to start, running ones get SIGSTOP. The hold
+                has no time limit, so with a busy foreground it starves the background
     tool_hold   also hold them while the foreground runs a heavy tool of its own
     protect     limit background LLM work while the foreground runs a tool in
                 protect_set (default PROTECT): on this SoC GPU work slows CPU tools.
@@ -252,7 +253,7 @@ class Foreground(Policy):
     SUSPEND = {"stream", "stream-1", "stream-2", "stream-4"}
     PROTECT = {"pandas", "pandas-small"}
 
-    def __init__(self, suspend: bool = True, protect: bool = False, prio: bool = False,
+    def __init__(self, suspend: bool = False, protect: bool = False, prio: bool = False,
                  tool_hold: bool = False, hold: set[str] | None = None,
                  protect_set: set[str] | None = None, protect_k: int = 0,
                  protect_phase: str = "all", protect_duty: float | None = None,
@@ -444,18 +445,18 @@ class Foreground(Policy):
 def foreground(variant: str) -> Foreground:
     """Named variants used by experiments/foreground.py. All give the foreground an
     exclusive LLM lane (prio, 8-token background decode chunks, 256-token prefill pieces)
-    and differ in how they treat background LLM work while the foreground runs a heavy tool.
+    and differ in how they limit background LLM work while the foreground runs a heavy
+    tool. None of them holds background tools: holding them for as long as the foreground
+    is busy starved the background (the foreground is busy nearly all the time).
     """
-    lane = dict(prio=True, bg_chunk=8, bg_piece=256)
-    hold = dict(lane, suspend=True, tool_hold=True, hold=HEAVY_TOOLS)
-    prot = dict(hold, protect=True, protect_set=HEAVY_TOOLS)
+    lane = dict(prio=True, bg_chunk=8, bg_piece=256, suspend=False)
+    prot = dict(lane, protect=True, protect_set=HEAVY_TOOLS)
     return {
         # LLM priority only: background LLM work continues during foreground tools
-        "fg-lane-hold": lambda: Foreground(**hold),
+        "fg-lane": lambda: Foreground(**lane),
         # no background LLM work during foreground heavy tools
-        "fg-lane-protect": lambda: Foreground(**dict(lane, suspend=False, protect=True,
-                                                     protect_set=HEAVY_TOOLS)),
-        # block only background prefill (the most power-hungry phase)
+        "fg-lane-protect": lambda: Foreground(**prot),
+        # block only background prefill (the most power-hungry phase on the M4)
         "fg-protect-prefill": lambda: Foreground(**prot, protect_phase="prefill"),
         # ablation: let k=1 background agent keep running
         "fg-protect-k1": lambda: Foreground(**prot, protect_k=1),
@@ -464,12 +465,13 @@ def foreground(variant: str) -> Foreground:
            for d in (0.1, 0.25, 0.5)},
         **{f"fg-busy-{int(b * 100)}": (lambda b=b: Foreground(**prot, protect_busy=b))
            for b in (0.1, 0.25, 0.5)},
-        # busy cap with ganged bursts, so background decode batches (not yet measured)
+        # busy cap with ganged bursts, so background decode batches
         **{f"fg-gang-{int(b * 100)}": (lambda b=b: Foreground(**prot, protect_busy=b, gang_s=0.15))
            for b in (0.25, 0.5)},
     }[variant]()
 
-FG_VARIANTS = ["fg-lane-hold", "fg-lane-protect", "fg-protect-prefill", "fg-protect-k1",
+
+FG_VARIANTS = ["fg-lane", "fg-lane-protect", "fg-protect-prefill", "fg-protect-k1",
                *(f"fg-{k}-{d}" for k in ("duty", "busy") for d in (10, 25, 50)),
                "fg-gang-25", "fg-gang-50"]
 
