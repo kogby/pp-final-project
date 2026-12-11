@@ -1,19 +1,14 @@
-"""Equal agents sharing one machine: sweep the number of agents under each policy.
+"""Equal agents sharing one machine, for several numbers of agents and policies.
 
-    uv run experiments/scaling.py --n 1 2 4 8 12 --policies naive stagger selective \
-        --tag nsweep
+    uv run experiments/scaling.py --n 1 2 4 8 12 --policies naive stagger selective --tag nsweep
     uv run experiments/scaling.py --ctx 32768 --slots 2 --n 2 3 4 6 \
-        --offload resident drop lru tool oracle --human-cap 120 --gap-cap 120 --tag e3-tool120
+        --offload resident drop lru tool oracle --tag e3-tool120
 
-Every agent replays the same requests at every N and policy, so runs are comparable.
-First one agent replays all requests back to back ("solo"), which gives each request's
-time alone. Each run then records throughput, p95 request time and each request's
-slowdown (time with N agents / time alone).
-
-With --slots S, the server holds at most S agents' KV caches, and N > S agents share
-them under each --offload mode (agentsched.replay.SlotPool). Logs are then named
-log_<policy>_<offload>_S<s>_N<n>.csv. With N <= S every mode behaves like resident.
-Writes results/scaling/<host>[-tag]/{config.json, summary.csv, slowdown.csv, log_*.csv}.
+One agent first replays every request alone, which gives each request's time alone.
+Each run then records throughput, p95 request time and each request's slowdown. With
+--slots, the server holds only that many KV caches and agents share them under each
+--offload mode. Every run replays the same requests.
+Writes results/scaling/<host>[-tag]/.
 """
 
 from __future__ import annotations
@@ -81,7 +76,7 @@ def main() -> None:
     sreq = solo[solo.kind == "request"].set_index("rid")
     alone = sreq.t1 - sreq.t0
     rows, slow = [], []
-    for n in a.n:   # the no-contention reference: each request at its solo time
+    for n in a.n:   # reference with no contention: every request at its time alone
         act = alone[[r.rid for agent in per_agent[:n] for r in agent]]
         rows.append({"policy": "ideal", "agents": n, "requests": len(act),
                      "throughput_rpm": n * 60 / alone.mean(),

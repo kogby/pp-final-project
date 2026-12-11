@@ -1,19 +1,15 @@
-"""Interference profiles: how much a tool and batched decode slow each other.
+"""Interference profiles: how much a tool and decode slow each other.
 
-    uv run experiments/interference.py --tools sleep spin stream pandas-small --rounds 3
-    uv run experiments/interference.py --tools grep compile build test --rounds 3 --tag real
-    uv run experiments/interference.py --tools stream stream-4 stream-2 stream-1 --rounds 3 \
-        --tag threadcap
+    uv run experiments/interference.py --tools sleep spin stream pandas-small
+    uv run experiments/interference.py --tools grep compile build test --tag real
+    uv run experiments/interference.py --tools stream stream-4 stream-2 stream-1 --tag threadcap
 
-For each batch size B, B agents decode continuously on llama-server. For each tool we
-time it alone, measure decode alone, then run both together:
+With B sequences decoding on the server, each tool is timed alone and then with decode:
   tool_slowdown   = tool time with decode / tool time alone
-  decode_slowdown = decode tokens/s alone / decode tokens/s while the tool runs
-Decode alone is measured just before and just after the tool and averaged, so slow drift
-(heat on a fanless laptop) cancels. Short tools repeat until one measurement lasts
-MIN_S. --pin TOOL=CPU runs a tool under `taskset` (Linux), so on chips with two core
-types the alone and loaded runs use the same kind of core.
-Writes results/interference/<host>[-tag]/{cards.csv, cards_summary.csv}.
+  decode_slowdown = decode tokens/s alone / decode tokens/s with the tool
+Decode alone is the mean of the windows just before and after the tool, so slow drift
+from heat cancels. --pin TOOL=CPU runs a tool on one core with taskset (Linux).
+Writes results/interference/<host>[-tag]/.
 """
 
 from __future__ import annotations
@@ -33,13 +29,13 @@ from agentsched.llm import Client, server
 from agentsched.toolsuite import TOOLS
 
 CTX = 2048      # context of each decoding agent
-CHUNK = 16      # tokens per request, so decode-rate samples are fine-grained
-MIN_S = 4.0     # short tools (rg) repeat until one measurement lasts this long
+CHUNK = 16      # tokens per request, for fine-grained rate samples
+MIN_S = 4.0     # short tools repeat until a measurement lasts this long
 BASE_S = 6.0    # seconds of decode-only measurement before and after each tool
 
 
 def run(name: str, pins: dict[str, int], k: int | None = None) -> tuple[float, int]:
-    """Wall time of k back-to-back runs (k=None: enough runs to last MIN_S), and k."""
+    """Total time of k back-to-back runs, and k. With k=None, use enough runs to last MIN_S."""
     t = TOOLS[name]
     cmd = t.cmd()
     if name in pins:
@@ -61,7 +57,7 @@ def run(name: str, pins: dict[str, int], k: int | None = None) -> tuple[float, i
 
 
 class Decoders:
-    """B agents decoding back to back; records (start, end, tokens) per request."""
+    """B sequences decoding nonstop, recording (start, end, tokens) for each request."""
 
     def __init__(self, url: str, b: int):
         self.c, self.b = Client(url), b
@@ -100,7 +96,7 @@ class Decoders:
 async def measure(url: str, b: int, tools: list[str], pins: dict[str, int]) -> list[dict]:
     dec = Decoders(url, b)
     task = asyncio.create_task(dec.run())
-    while len(dec.samples) < 3 * b:     # every agent has prefilled and decoded a little
+    while len(dec.samples) < 3 * b:     # wait until every sequence is decoding
         await asyncio.sleep(0.5)
     await asyncio.sleep(3)
     rows = []

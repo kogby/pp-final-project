@@ -1,17 +1,13 @@
-"""Does GPU work lower CPU speed through the shared power and heat budget?
+"""Does GPU work slow the CPU through the shared power and heat budget?
 
     macOS:  sudo -v && caffeinate -i uv run experiments/power_check.py
     Linux:  uv run experiments/power_check.py
-            uv run experiments/power_check.py --heat      (no root needed)
+    both:   uv run experiments/power_check.py --heat
 
-Default: run a ~2 s CPU loop through six 10 s phases (idle, alone, decode, decode + loop,
-prefill + loop, alone again) while sampling CPU and GPU clocks and power: powermetrics
-on macOS, cpufreq, thermal zones and nvidia-smi on Linux. Writes
-results/power_check/<host>/{samples.csv, phases.csv}.
-
---heat: time the loop back to back for 60 s alone, 8 min under continuous prefill, then
-90 s alone, to see whether its slowdown grows as the machine heats up. Writes
-results/heat_check/<host>/runs.csv.
+By default a 2 s CPU loop runs alone, beside decode, and beside prefill, while CPU and
+GPU clocks and power are sampled. Writes results/power_check/<host>/.
+With --heat the loop runs for 60 s alone, 8 min beside prefill, then 90 s alone, to see
+whether its slowdown grows as the machine heats up. Writes results/heat_check/<host>/.
 """
 
 from __future__ import annotations
@@ -116,7 +112,7 @@ def main() -> None:
         raise SystemExit("run `sudo -v` first: powermetrics needs root")
     out = ROOT / ("results/heat_check" if a.heat else "results/power_check") / host()
     out.mkdir(parents=True, exist_ok=True)
-    units = max(1, round(2.0 / calibrate({"spin"})["spin"].u))      # ~2 s loop runs
+    units = max(1, round(2.0 / calibrate({"spin"})["spin"].u))      # 2 s per run
 
     samples: list = []
     raw = out / "powermetrics.txt"

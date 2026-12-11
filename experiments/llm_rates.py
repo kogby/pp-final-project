@@ -2,10 +2,9 @@
 
     uv run experiments/llm_rates.py
 
-1. llama-bench: prefill and decode tokens/s at several context depths (one sequence).
-2. llama-batched-bench: decode step time against the number of sequences decoding
-   together and the context of each, i.e. how each added agent slows every agent's step.
-Writes results/llm_rates/{depth,batched}_<host>.csv and rates.csv (all hosts).
+llama-bench gives prefill and decode tokens/s at several context lengths, and
+llama-batched-bench gives the decode step time for several sequences decoding together.
+Writes results/llm_rates/.
 """
 
 from __future__ import annotations
@@ -43,7 +42,7 @@ def batched_sweep(ctxs: list[int], batches: list[int]) -> pd.DataFrame:
                        "-ntg", "128", "-npl", ",".join(map(str, batches)),
                        "--output-format", "jsonl"])
     df = pd.DataFrame(rows)
-    df["step_ms"] = df.t_tg / df.tg * 1000      # t_tg: seconds for tg tokens per sequence
+    df["step_ms"] = df.t_tg / df.tg * 1000      # t_tg: seconds to decode tg tokens
     df["agg_tps"] = df.speed_tg
     return df[["n_kv_max", "pp", "pl", "step_ms", "agg_tps", "speed_pp"]].rename(
         columns={"pp": "ctx", "pl": "batch"})
@@ -68,7 +67,7 @@ def main() -> None:
     depth.to_csv(OUT / f"depth_{tag}.csv", index=False)
     print(depth.round(1).to_string(index=False))
     rates = rates_table(depth).assign(host=tag)
-    if (OUT / "rates.csv").exists():      # one file for every host; replace this host's rows
+    if (OUT / "rates.csv").exists():      # keep the other host's rows
         old = pd.read_csv(OUT / "rates.csv")
         rates = pd.concat([old[old.host != tag], rates], ignore_index=True)
     rates.to_csv(OUT / "rates.csv", index=False)

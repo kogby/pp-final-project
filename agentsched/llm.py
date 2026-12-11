@@ -1,19 +1,10 @@
-"""llama-server launcher and async client.
+"""Start llama-server and talk to it.
 
-Agents talk to one llama-server with N slots (continuous batching). Prompts are
-token-id lists so prefill lengths match the trace exactly; `cache_prompt` plus a
-fixed slot per agent keeps each agent's prefix in KV cache between steps.
+All agents share one server with one slot per agent. Prompts are token ids, so prefill
+lengths match the trace, and each agent keeps its own slot so its prefix stays cached.
 
-The RAM prompt cache is off by default (`cache_ram=0`). With it on (llama-server's
-default, 8 GiB), every new task copies the KV of each idle slot whose tokens changed
-into host RAM. On unified memory that copy lands in the same DRAM pool, and the
-replay sends a request per decode chunk, so it would add hidden memcpy traffic and
-memory to every multi-agent run.
-
-Slot save/restore (`slot_save_path`) writes or reads one slot's KV to a file. It
-runs on the server's main loop, so every slot stalls while it runs. llama.cpp
-writes with buffered fwrite and no fsync, so a save returns once the data is in the
-page cache, and a restore right after a save reads from RAM.
+Saving or restoring a slot runs on the server's main loop, so every slot stalls while it
+runs. A save returns once the data is in the OS page cache.
 """
 
 from __future__ import annotations
@@ -32,21 +23,20 @@ from agentsched import ROOT
 
 MODEL = Path(os.environ.get("AGENTSCHED_MODEL", ROOT / "data/models/Qwen3-8B-Q4_K_M.gguf"))
 SLOT_DIR = ROOT / "data/slots"
-PORT = int(os.environ.get("AGENTSCHED_PORT", 8080))  # 8080 is taken on the shared GB10
+PORT = int(os.environ.get("AGENTSCHED_PORT", 8080))
 
 
 @contextmanager
 def server(n_slots: int, ctx_per_slot: int, model: Path = MODEL, port: int = PORT,
-           log: Path | None = None, cache_ram: int = 0, slot_save_path: Path | None = None,
+           log: Path | None = None, slot_save_path: Path | None = None,
            extra: tuple[str, ...] = ()):
-    """Run llama-server for the duration of the block.
-
-    cache_ram: MiB of RAM prompt cache (0 = off). slot_save_path: enables the
-    /slots save/restore API, with files kept in that directory.
-    """
+    """Run llama-server for the duration of the block. slot_save_path turns on slot
+    save and restore, with the files kept in that directory."""
+    # The RAM prompt cache is off: on unified memory it copies idle slots' KV caches
+    # into the same memory on every request.
     argv = ["llama-server", "-m", str(model), "--port", str(port), "-np", str(n_slots),
             "-c", str(n_slots * ctx_per_slot), "-fa", "on", "--no-webui",
-            "--cont-batching", "--metrics", "--slots", "--cache-ram", str(cache_ram)]
+            "--cont-batching", "--metrics", "--slots", "--cache-ram", "0"]
     if slot_save_path is not None:
         slot_save_path.mkdir(parents=True, exist_ok=True)
         argv += ["--slot-save-path", str(slot_save_path)]
@@ -84,7 +74,7 @@ class Client:
         self.http = httpx.AsyncClient(base_url=url, timeout=None)
 
     async def complete(self, tokens: list[int], n_predict: int, slot: int) -> dict:
-        """Prefill `tokens` (reusing cached prefix) and decode exactly n_predict tokens."""
+        """Prefill `tokens` (reusing the cached prefix) and decode exactly n_predict tokens."""
         r = await self.http.post("/completion", json={
             "prompt": tokens,
             "n_predict": n_predict,
@@ -110,12 +100,12 @@ class Client:
         }
 
     async def slot_save(self, slot: int, filename: str) -> dict:
-        """Write the slot's tokens and KV to <slot_save_path>/filename. Stalls all slots."""
+        """Save the slot's KV cache to <slot_save_path>/filename. Stalls all slots."""
         j = await self._slot_action(slot, "save", filename)
         return {"n_tokens": j["n_saved"], "bytes": j["n_written"], "ms": j["timings"]["save_ms"]}
 
     async def slot_restore(self, slot: int, filename: str) -> dict:
-        """Load a saved file into `slot` (any slot, not only the one it came from)."""
+        """Load a saved file into `slot`, which can differ from the slot it came from."""
         j = await self._slot_action(slot, "restore", filename)
         return {"n_tokens": j["n_restored"], "bytes": j["n_read"],
                 "ms": j["timings"]["restore_ms"]}
@@ -136,8 +126,8 @@ class Client:
 
 
 async def busy(url: str, mode: str, stop: asyncio.Event) -> None:
-    """Keep the server busy until stop is set: "decode" streams long generations from a
-    short prompt (bandwidth-bound), "prefill" sends fresh 4k-token prompts (compute-bound)."""
+    """Keep the server busy until stop is set, with long decodes ("decode") or fresh
+    4k-token prompts ("prefill")."""
     c = Client(url)
     rng = random.Random(1)
     while not stop.is_set():
