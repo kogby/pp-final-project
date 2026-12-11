@@ -1,0 +1,725 @@
+% 15-418/618 Fall 2026 -- Final Project Report
+
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage[hidelinks]{hyperref}
+\usepackage{microtype}
+\usepackage{float}
+\usepackage[section]{placeins}
+\renewcommand{\topfraction}{0.85}
+\renewcommand{\bottomfraction}{0.6}
+\renewcommand{\textfraction}{0.1}
+\renewcommand{\floatpagefraction}{0.75}
+\setcounter{totalnumber}{4}
+\usepackage{tikz}
+\usetikzlibrary{positioning,fit,arrows.meta}
+
+\setlist{nosep}
+\newcommand{\todo}[1]{\textcolor{red}{\textbf{[TODO: #1]}}}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{Scheduling Concurrent Coding Agents on\\
+  Unified-Memory Hardware\\[6pt]
+  \large 15-418/618 Fall 2026 Final Report}
+\author{Jerry Chen (chinjuic) \and Ethan Chiu (ethanchi)}
+\date{December 10, 2026}
+
+\begin{document}
+\maketitle
+
+\noindent Project page: \url{https://kogby.github.io/pp-final-project/}\\
+Code: \url{https://github.com/kogby/pp-final-project}
+
+% ===========================================================================
+\section{Summary}
+
+We studied how to run several LLM coding agents at once on a single machine with unified memory. On such a machine, the GPU that generates tokens and the CPU that runs the agents' tools (compilers, test suites, data scripts) share one pool of memory. We built a runtime that replays real agent sessions from a public trace of coding-agent activity~\cite{tracelab}. A scheduling policy sits between the agents and the hardware and decides when each piece of work runs. We ran everything on two machines, an NVIDIA DGX Spark (128 GB) and an Apple M4 MacBook Air (16 GB).
+
+We found four things. First, a single agent offers little parallelism, at most
+1.06--1.24$\times$ from overlapping its own steps, we get more room for improvement
+by running several agents. Once several agents share the machine, throughput
+is limited by the memory bandwidth that token generation needs. Running a tool
+next to token generation always gets more total work done than taking turns,
+so a policy that only decides when tools run cannot beat simply running
+everything at once. Second, when there are more agents than the memory reserved
+for their model state, moving idle agents' state out of memory raises
+throughput 1.3--1.4$\times$ on the GB10. With room for two of six agents, this
+recovers 85--115\% of the gap to having room for every agent. Third, when one agent is
+interactive and others run in the background, the background work slows
+the interactive agent 2.9$\times$ on the M4 and 1.5$\times$ on the GB10, mostly
+by slowing its tools. On the M4 the cause is the shared power budget, and on the
+GB10 it is shared memory bandwidth. Capping how much GPU time the background
+agents get while the interactive agent runs a tool brings its slowdown down to
+1.1--1.3$\times$ on both machines, at the cost of 20--40\% of the total work.
+Fourth, giving a tool fewer threads instead of pausing it gets 5--7\% more total
+work done on the M4, where a single thread already uses all the memory
+bandwidth.
+
+% ===========================================================================
+\section{Background}
+
+\subsection{How a coding agent works}
+
+A coding agent such as Claude Code or Codex responds to a request with a loop. The
+language model reads the conversation so far and writes a response that ends
+in one or more tool calls. The agent runs those tools, adds their output to
+the conversation, and asks the model again. Each model step needs the output
+of the previous tool, and each tool call needs the previous model step, so one
+request is a chain of alternating model steps and tool steps.
+
+A model step has two phases. \emph{Prefill} reads the new part of the prompt,
+such as the user's message or a tool's output, in one large matrix
+multiplication, so it is limited by compute. \emph{Decode} then generates the
+response one token at a time. Every token requires reading all of the model's
+weights (5\,GB for the 8B Qwen3 model at 4-bit precision we
+use) and the agent's \emph{KV cache}, the stored keys and values for every
+token in its conversation. The KV cache takes about 144\,KB per token, that's
+1.2\,GB for an 8k-token conversation. Decode is
+therefore limited by memory bandwidth. A tool is an ordinary program on the
+CPU, such as the \code{rg} text search, a C++ compiler, a \code{cmake} build,
+a \code{pytest} test suite, or a \code{pandas} data script.
+
+
+\paragraph{Inputs and outputs.} 
+The input to our system is a set of agent
+sessions together with a scheduling policy. The sessions come from
+TraceLab, a public trace of real coding-agent sessions that
+records the token counts and duration of every model step and tool call. The
+output is the same tokens and tool runs each agent would produce alone, along
+with a timed log of every step, from which we compute latency, throughput, and
+where the time went.
+
+\subsection{Where the parallelism is}
+
+\paragraph{Little parallelism within one agent.} The only freedom in a sequential agent session is to run a model step and a tool step at the same time, by pipelining
+or by guessing the next tool call early~\cite{conveyor,paste,llmcompiler}.
+Overlap can at best hide the shorter of the two, which caps how much faster a
+request can get. Over 41.5 thousand requests in the trace
+(Table~\ref{tab:headroom}), the cap is 1.05--1.08$\times$ when each model step
+overlaps only the tool call next to it, and 1.11--1.24$\times$ even with
+perfect guessing arbitrarily far ahead. The reason is that tool time is
+concentrated in a few requests. Of all requests, 38\% call no tool at all,
+and the 3.1\% of tool calls that take longer than a minute hold 84\% of all
+tool time (Figure~\ref{fig:tail}).
+
+\begin{table}[htbp]
+\centering\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Model time taken from & Share of time & Best speedup, & Best speedup, \\
+ & in tools & one step ahead & unlimited \\
+\midrule
+The trace (cloud model) & 50\% & 1.06$\times$ & 1.20$\times$ \\
+Qwen3-8B on the M4, 16k / 32k context & 20\% / 12\% & 1.07 / 1.05$\times$ & 1.17 / 1.11$\times$ \\
+Qwen3-8B on the GB10, 16k / 32k context & 44\% / 40\% & 1.08 / 1.08$\times$ & 1.24 / 1.24$\times$ \\
+\bottomrule
+\end{tabular}
+\caption{Upper bound on how much faster one agent can get by running its tools
+at the same time as its own model steps. \emph{One step ahead} overlaps each
+model step only with the tool call next to it. \emph{Unlimited} lets any model
+step overlap any tool call of the same request. Totals are summed over all
+requests. We removed time that was waiting for human response, and each step is capped at 30 minutes. The last two rows replace each recorded model step with the time our
+local model takes for the same number of tokens, so we can see the share of time in tools drop lower than the trace.}
+\label{tab:headroom}
+\end{table}
+
+\paragraph{More parallelism across agents, but they share the hardware.} Different
+agents do not depend on each other, so their steps can run at the same time. The model server combines every agent that is currently decoding into one batch, so the weights are read once per
+step for the whole batch~\cite{orca}. Tools of different agents run as separate
+processes on different cores, and one agent's tool can run while another agent
+decodes on the GPU. But on a unified-memory machine none of this
+work is independent in hardware. All of it reads the same memory, and on a
+laptop chip all of it draws from the same power budget. Earlier systems that
+overlap tools with generation were evaluated on discrete GPUs, where CPU work
+is nearly free~\cite{conveyor,paste}, while recent work on phones and edge
+devices shows that this is not true when memory is shared~\cite{sereno,edgeagent}.
+
+\paragraph{Batching reuses the model weights but not the KV cache.} Batching makes each weight reused once per agent in the batch. The KV cache has no such reuse, because each agent has its own, so
+every added agent adds its own reads to every step.
+Decoding slows as conversations grow because every token reads the whole KV
+cache. It falls from 19.1 to 11.2 tokens per second on the M4 when context
+grows from empty to 16k tokens, and from 46 to 24 on the GB10 between empty and
+32k context. Batching helps less as conversations grow.
+
+\paragraph{Which requests have tool time.} The trace mixes very different
+requests, so we sort them into four groups by the share of their active time
+(model time plus tool time, leaving out waits on a human) that is spent in
+tools. \emph{Chats} run no tools. \emph{Model-bound} requests spend
+under 20\% of their active time in tools, \emph{balanced} ones 20--70\%, and
+\emph{tool-bound} ones more than 70\%. The cut-offs are round numbers we chose. Table~\ref{tab:groups} shows how much of the trace
+each group holds. Chats are 58\% of all requests, but they are short, so they
+hold only 11\% of the active time and almost none of the tool time. Balanced
+and tool-bound requests are only 22\% of requests but hold 65\% of the active
+time and 96\% of the time spent in CPU tools. Scheduling tools only matters
+where there are tools, so our experiments replay requests from these two
+groups, each picked with probability proportional to its active time.
+
+\begin{table}[htbp]
+\centering\small
+\begin{tabular}{@{}ll|rrr@{}}
+\toprule
+Group & Time in tools & Share of requests & Share of active time & Share of CPU tool time \\
+\midrule
+Chat & none & 58\% & 11\% & 0\% \\
+Model-bound & under 20\% & 21\% & 24\% & 4\% \\
+Balanced & 20--70\% & 18\% & 41\% & 44\% \\
+Tool-bound & over 70\% & 3\% & 24\% & 52\% \\
+\bottomrule
+\end{tabular}
+\caption{Trace requests grouped by the share of their active time spent in
+tools. Each column sums to 100\%. Model time uses our local model's speed on the GB10.}
+\label{tab:groups}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.6\linewidth]{figs/tool_tail.png}
+\caption{A few long tool calls hold most of the tool time. Calls longer than a
+minute are 3.1\% of all calls but hold 84\% of all tool time.}
+\label{fig:tail}
+\end{figure}
+
+\subsection{Hardware platforms}
+
+We use two machines whose CPU and GPU share one physical memory
+(Table~\ref{tab:hw}).
+
+\begin{table}[htbp]
+\centering\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+ & Apple M4 MacBook Air & NVIDIA GB10 (DGX Spark) \\
+\midrule
+CPU cores & 4 performance + 6 efficiency & 10 performance + 10 efficiency (Arm) \\
+GPU & 10-core Apple GPU & Blackwell GPU \\
+Memory & 16\,GB, 120\,GB/s & 128\,GB, 273\,GB/s \\
+Cooling & fanless & fan \\
+Decode speed, empty / 16k context & 19.1 / 11.2 tokens/s & 46 / 32 tokens/s \\
+Prefill speed, empty / 16k context & 195 / 76 tokens/s & 3{,}662 / 2{,}248 tokens/s \\
+\bottomrule
+\end{tabular}
+\caption{The two machines. Speeds are for Qwen3-8B at 4-bit precision.}
+\label{tab:hw}
+\end{table}
+
+% ===========================================================================
+\section{Approach}
+
+\subsection{System overview}
+
+Figure~\ref{fig:system} shows the replay runtime we built on top of
+\code{llama.cpp}~\cite{llamacpp}, which we use unchanged as the model server.
+A scheduling policy decides when each agent's model steps and tool calls run.
+Model steps run on one shared server on the GPU, and tools run on the CPU.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners=2pt, align=center, font=\small, minimum height=0.8cm},
+  >=Stealth]
+  \node[box, fill=gray!10, minimum width=2.3cm] (a1) at (0,1.2) {Agent 1};
+  \node[box, fill=gray!10, minimum width=2.3cm] (a2) at (0,0.2) {Agent 2};
+  \node[font=\small] at (0,-0.5) {$\vdots$};
+  \node[box, fill=gray!10, minimum width=2.3cm] (an) at (0,-1.2) {Agent $N$};
+  \node[box, fill=green!12, minimum width=2.6cm, minimum height=3.1cm, align=center]
+       (pol) at (3.7,0) {Scheduling\\policy\\[2pt]\scriptsize decides when\\\scriptsize each step runs\\
+       \scriptsize and whose model\\\scriptsize state stays in memory};
+  \node[box, fill=blue!10, minimum width=3.4cm, minimum height=1.3cm] (srv) at (8.6,1.1)
+       {model server\\\scriptsize one batch for all agents\\\scriptsize GPU};
+  \node[box, fill=orange!15, minimum width=3.4cm, minimum height=1.3cm] (tl) at (8.6,-1.1)
+       {tool programs\\\scriptsize search, compile, test, \ldots\\\scriptsize CPU cores};
+  \node[box, fill=yellow!15, minimum width=1.5cm, minimum height=3.1cm, align=center] (mem) at (12.1,0)
+       {shared\\memory\\[2pt]\scriptsize weights\\\scriptsize KV caches\\\scriptsize tool data};
+  \draw[->] (a1) -- (pol); \draw[->] (a2) -- (pol); \draw[->] (an) -- (pol);
+  \draw[->] (pol.east |- srv) -- node[above, font=\scriptsize]{model steps} (srv);
+  \draw[->] (pol.east |- tl) -- node[below, font=\scriptsize]{tool runs} (tl);
+  \draw[<->] (srv) -- (mem); \draw[<->] (tl) -- (mem);
+\end{tikzpicture}
+\caption{The replay runtime. Agents replay requests from the trace, and a
+scheduling policy decides when their model steps and tools run. Model work and
+tools share one memory and, on the M4, one power budget.}
+\label{fig:system}
+\end{figure}
+
+We use Python's \code{asyncio} to run the agents, \code{llama.cpp} with Metal
+on the M4 and CUDA on the GB10 for the model, and C++, Rust, and Python
+programs as tools. We read power and clock speeds with \code{powermetrics} on
+macOS and with the standard Linux CPU-frequency and GPU monitoring tools on the
+GB10.
+
+Each agent's KV cache lives in one \emph{slot} of the model server. The server
+runs all slots that are decoding as one batch on the GPU. Each tool call becomes an
+operating-system process that the kernel schedules on the CPU cores. The policy
+controls this mapping over time. It decides which agents are in the decode
+batch, which tools are running, and whose KV cache is in a slot.
+
+\subsection{Replaying the trace faithfully}
+
+For each model step, the server reads the trace's number of new prompt tokens
+and generates exactly the trace's number of output tokens, extending that
+agent's conversation as a real session would. We scale conversations down to
+4k--32k tokens to fit a local model and cap the length of each response.
+
+We experiemented tool call with a \emph{synthetic tool} at first for simplicity, either a CPU loop, a memory-streaming kernel, or a \code{pandas} script, that does as much work as the recorded call took on an idle machine. Because the amount of work is fixed
+rather than the time, contention slows it down the way it would slow a real
+program. We repeat key experiments with real programs, namely \code{rg}, a C++
+compile, a \code{cmake} build, and a \code{pytest} suite.
+
+Scheduling only changes when work happens, so every agent must generate the
+same tokens as when it runs alone.
+
+We request each response in small chunks, so the policy can pause an agent
+partway through a response (Section~\ref{sec:overheads} measures the cost).
+
+\subsection{Tool-Aware Scheduler: Scheduling policies}
+
+We study three settings that relax one assumption at a time. They can be representative of different usecases. In the first, all agents matter equally and all their KV caches fit in memory. The second
+keeps the agents equal but leaves room for fewer KV caches than there are
+agents. The third keeps everything in memory but makes one agent matter more
+than the others.
+
+\paragraph{Equal agents, all in memory.} The goal is total throughput.
+\begin{itemize}
+\item \emph{Unscheduled} runs everything as soon as it is ready. It is the
+  baseline for all comparisons.
+\item \emph{Always-pause} pauses all decoding while any tool runs,
+  so tools never share memory with decode.
+\item \emph{Selective-pause} pauses decoding only for tools that slow decode
+  down (on the GB10 is the memory-streaming kernel).
+\item \emph{Alone} is each request's time when its agent has the machine to
+  itself. It serves as a lower bound, not a policy.
+\end{itemize}
+
+\paragraph{Equal agents, not all in memory.} The server keeps each agent's KV
+cache in a \emph{slot}, a region of memory reserved for one conversation. With
+$S$ slots and $N>S$ agents, an agent that leaves to run a tool or to wait for a
+human can give its slot to an agent that is ready.
+\begin{itemize}
+\item \emph{Keep-resident} never takes a slot away, so extra agents wait for
+  one to free up.
+\item \emph{Drop-and-recompute} discards the idle agent's KV cache and rebuilds
+  it from the conversation when the agent returns.
+\item \emph{LRU offload} copies the KV cache of the least recently used agent
+  out of its slot and copies it back when the agent returns.
+\item \emph{Tool-aware offload} picks whom to evict by the kind of wait. An
+  agent waiting on a web request, a subagent, or a human can lose its slot at
+  once, one running a shell command only after 2\,s, and one reading or
+  editing a file never.
+\item \emph{Oracle offload} knows how long each wait will be and copies the
+  cache back just in time. This serves as an upper bound.
+\end{itemize}
+
+\paragraph{Prioritizing one interactive agent.} A user waits on one
+interactive agent while the rest run in the background. The
+interactive agent alternates between model steps on the GPU and tools on the
+CPU. Every policy keeps background agents off the GPU during the interactive
+agent's model steps, and they differ in how they share the GPU while the
+interactive agent runs a tool (Table~\ref{tab:fgpolicies}). Background tools
+always run.
+
+\begin{table}[htbp]
+\centering\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+ & \multicolumn{2}{c}{Background agents' GPU use while the interactive agent is} \\
+\cmidrule(l){2-3}
+Policy & in a model step & running a tool \\
+\midrule
+Unscheduled (baseline) & allowed & allowed \\
+LLM priority & blocked & allowed \\
+GPU cap & blocked & a fraction $b$ of the time \\
+Batched GPU cap & blocked & a fraction $b$ of the time, in one batch \\
+Block background LLM & blocked & blocked \\
+\bottomrule
+\end{tabular}
+\caption{Policies for one interactive agent. Background agents' tools always
+run.}
+\label{tab:fgpolicies}
+\end{table}
+
+\subsection{Observations that shaped the design}
+\label{sec:iter}
+
+\paragraph{One agent has little to overlap.} As mentioned, overlapping an agent's tools with its own model steps gains at most 1.07$\times$ when overlapping one step at a
+time (Table~\ref{tab:headroom}). Filling spare room in the decode batch with
+speculative work does not help either. On the M4, every extra sequence in the
+batch slows every agent, and four sequences double the time of each step. We
+therefore focusing on running many agents at once.
+
+\paragraph{Interference goes both ways and is uneven.} For each tool we
+measure how much it slows decode and how much decode slows it. We call these
+measurements \emph{interference profiles} (Section~\ref{sec:cards}). Only some
+tools slow decode down, which motivates Selective-pause.
+
+\paragraph{Pausing always loses work.} Suppose that when a tool and decode run
+at the same time, the tool runs $s_\text{tool}$ times slower and decode runs
+$s_\text{decode}$ times slower than alone. Each second, they then finish
+$P = 1/s_\text{tool} + 1/s_\text{decode}$ seconds' worth of solo work. Taking
+turns finishes exactly one second's worth, because only one of them runs at a
+time. We call $P$ the \emph{combined progress}. It is above 1 for every pair
+we measured (Table~\ref{tab:cards}), so pausing either side always finishes less work than running
+both. Unscheduled is still slower than Alone, because agents that decode at
+the same time share memory bandwidth. Deciding when tools run does not change
+that, so it cannot close the gap. So we looked for other possibilities. For example: which KV cache stays in memory and which agent gets the GPU first.
+
+\paragraph{Background agents must not starve.} The interactive agent is almost
+always busy, in either a model step or a tool. Our first policies also paused
+background tools for as long as it was busy, and it caused starvation on background agents with heavy tool calls. So, our updated policies never pause background tools,
+and only limit how much GPU time background agents use.
+
+% ===========================================================================
+\section{Results}
+
+\subsection{Slowdown}
+
+All results are compared against running alone on an idle machine. The
+\emph{slowdown} of a tool or a request is its time divided by its time running alone, so a slowdown of 1 means no interference.
+
+\subsection{Interference between tools and decode}
+\label{sec:cards}
+
+\begin{table}[htbp]
+\centering\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{M4} & \multicolumn{2}{c}{GB10} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Tool & tool slowed & decode slowed & tool slowed & decode slowed \\
+\midrule
+idle control (sleep) & 1.00 / 1.00 & 1.10 / 1.03 & 1.00 / 1.00 & 1.02 / 0.99 \\
+CPU loop & 2.20 / 1.99 & 1.05 / 0.84 & 1.00 / 1.10 & 1.00 / 1.03 \\
+memory-streaming kernel & 2.73 / 2.51 & 1.30 / 1.22 & 2.00 / 1.92 & 1.45 / 1.46 \\
+\code{pandas} script & 2.05 / 1.75 & 1.01 / 1.04 & 2.07 / 1.98 & 1.00 / 1.01 \\
+\midrule
+\code{rg} search & 1.24 / 1.32 & 1.11 / 1.05 & 1.59 / 1.59 & 1.02 / 1.01 \\
+C++ compile & 1.90 / 1.57 & 1.00 / 0.90 & 1.67 / 1.56 & 0.98 / 0.97 \\
+\code{cmake} build & 2.92 / 2.80 & 1.12 / 0.92 & 1.43 / 1.45 & 1.02 / 1.00 \\
+\code{pytest} suite & 2.02 / 1.72 & 1.01 / 1.08 & 1.13 / 1.21 & 0.99 / 0.94 \\
+\bottomrule
+\end{tabular}
+\caption{Interference profiles. Slowdowns of tool and decode when they
+run together, with 1 / 4 decoding sequences. Report the medians of three rounds. The idle control shows that M4 results are accurate to about 10\%. The
+compiler is \code{clang++} on the M4 and \code{g++} on the GB10.}
+\label{tab:cards}
+\end{table}
+
+Every policy depends on how much a tool and decode slow each other down, so
+we measure this first. Table~\ref{tab:cards} shows that decode slows down almost every tool, while
+only the memory-streaming kernel slows down decode noticeably. Different tools suffer on the two machines. On the GB10, the memory contention is the bottleneck, and only tools that use memory heavily slow down, by 1.1--2$\times$. 
+On the M4 every tool slows down by 2--3$\times$, including the CPU loop, which uses almost no memory (see Section~\ref{sec:power}). 
+Combined progress is above 1 for every pair, from 1.13 for the streaming kernel on the M4 to about 2 for tools that leave decode alone, meaning that running a tool parallel to decode always beats taking turns.
+
+\subsection{Equal agents, all in memory}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figs/scaling_gb10.pdf}
+\caption{Run on GB10, 8k context, 24 requests. Left, median request
+slowdown. Right, where each request's time goes, with bars for Unscheduled,
+Always-pause, and Selective-pause.}
+\label{fig:scaling}
+\end{figure}
+
+Since running a tool parallel to decode always beats taking turns, deciding when
+tools run should help little. We tested this with up to 12 equal agents
+whose KV caches all fit in memory.
+Under Unscheduled setting on the GB10, the median request takes 1.12$\times$ as long as Alone with two agents and 3.51$\times$ with twelve (Figure~\ref{fig:scaling}).
+The slowdown is mostly decode, which grows from 44 to 139\,s per request, while tool time stays around 40--55\,s. Selective-pause is within 1--2\% of Unscheduled, so it basically closes none of the gap, short of our goal of half. 
+We also measure \emph{throughput}, the requests completed per minute, and \emph{p95},
+the time when 95\% of requests finish. Selective-pause beats
+Always-pause, with 13--15\% more throughput and a 15--18\% lower p95, because Always-pause makes each request wait for tools (37--49\,s). With every agent in memory, the slowtime is due to sharing decode bandwidth, and deciding when tools run cannot alleviate this.
+
+\subsection{Limiting a tool instead of pausing it}
+\label{sec:threadcap}
+
+Instead of pausing a tool, we experiment a scheduler that gives a tool fewer resources (e.g. fewer threads) but still keep the tool runs in parallel with GPU work. 
+We ran the memory-streaming kernel with fewer threads but the same total work, and measure how it affects decode (Figure~\ref{fig:threadcap}).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.75\linewidth]{figs/threadcap.pdf}
+\caption{Combined progress of the memory-streaming kernel and decode, as the
+kernel gets fewer threads. Report medians of three rounds.}
+\label{fig:threadcap}
+\end{figure}
+
+On the M4 one thread already uses all the memory bandwidth, so extra threads 
+only consume more power that could otherwise be used by the GPU and other cores. 
+With one thread, both
+the kernel and decode run faster, and combined progress rises from 1.12 to
+1.18 with 1 decoding sequence and from 1.23 to 1.32 with 4. 
+On the GB10 one thread cannot use all the bandwidth. Fewer threads make decode faster, but the kernel slow down a lot. As a result, combined progress falls from 1.20 to 1.04.
+Limiting a tool helps only when the resource it gives up could not be used. The gains are not great and depend on the machine.
+
+\subsection{Equal agents, not all in memory}
+
+So far, we discuss the situation where every agent's KV cache fit in memory. With longer conversations or less memory, the server has fewer number of KV
+cache slots than agents, and an agent without a slot must wait. Choosing whose
+cache stays in memory is a scheduling decision.
+
+At a 32k context on the GB10, rebuilding an agent's KV cache takes 14.1\,s,
+while copying it out and back takes 1.77 and 0.38\,s, respectively. Moving a cache is much cheaper than rebuilding it.
+
+We give the server 2 slots and compare each offload policy with
+Keep-resident and with a reference run where every agent has a slot. We
+repeat the runs on three request samples (Table~\ref{tab:recovered}).
+With 6 agents, Tool-aware offload raises throughput 1.29--1.39$\times$ over
+Keep-resident in every sample and recovers 85--115\% of the gap to having the slots. Drop-and-recompute recovers 73--103\%. 
+Offloading recovers much because when 6 agents decoding together, each one run at only 15.4 tokens per second, comparing to 27 with two slots. Therefore, waiting for a slot costs about the same as sharing decode bandwidth with all 6 agents.
+
+\begin{table}[htbp]
+\centering\small
+\begin{tabular}{@{}lrrr|rr@{}}
+\toprule
+Request & 2 slots, & a slot & 2 slots, & gain over & gap \\
+sample & Keep-resident & for everyone & Tool-aware & Keep-resident & recovered \\
+\midrule
+1 & 0.79 & 1.06 & 1.10 & 1.39$\times$ & 115\% \\
+2 & 1.01 & 1.38 & 1.32 & 1.31$\times$ & 85\% \\
+3 & 0.71 & 0.95 & 0.92 & 1.29$\times$ & 89\% \\
+\bottomrule
+\end{tabular}
+\caption{Run on GB10, 6 agents, 32k context.
+Throughput in requests per minute}
+\label{tab:recovered}
+\end{table}
+
+Tail latency improves less consistently. With 6 agents, Tool-aware offload
+lowers p95 by 1.13--1.75$\times$ and beats Drop-and-recompute in all samples.
+With 4 agents the result ranges from 1.5$\times$ lower to about 1.2$\times$
+higher, because with only eight requests p95 is basically determined by a single slow request.
+The longer agents sit idle, the larger the gain, up to 3$\times$ when human
+waits reach 10 minutes (Figure~\ref{fig:offload}). Tool-aware offload also
+moves about three times less data than LRU offload. Overall, when the KV caches do not fit, offloading idle agents always raises throughput, and it lowers tail latency when agents sit idle for long enough.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\linewidth]{figs/offload_gb10.pdf}
+\caption{run on GB10, 32k context, 2 slots. How much lower
+each offload policy's p95 is comparing to Keep-resident's, as the longest human wait grows.}
+\label{fig:offload}
+\end{figure}
+
+\subsection{Prioritizing one interactive agent}
+\label{sec:fg}
+
+The settings so far treat all agent as equal and measure their total
+progress. However, a user often wait on one agent while others run in the
+background, so we now give one agent priority. An interactive agent replays 2 balanced requests with up to 10\,s of
+thinking time between them, while three background agents replay requests without pause. Both machines run the same three request
+samples. Besides the interactive agent's slowdown, we measure \emph{work}, the
+prefill, decode, and tool work finished per second, each counted by how long
+the task would take on an idle machine. We report work relative to an Unscheduled run on the same request sample.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\linewidth]{figs/frontier.pdf}
+\caption{Interactive slowdown (log scale) against background work relative to
+Unscheduled. Points are medians over three request samples, and bars span the
+range.}
+\label{fig:frontier}
+\end{figure}
+
+\begin{table}[htbp]
+\centering\small
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+ & \multicolumn{3}{c}{M4} & \multicolumn{3}{c}{GB10} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Policy & interactive & background & total & interactive & background & total \\
+ & slowdown & work & work & slowdown & work & work \\
+\midrule
+Unscheduled & 2.91 (2.63--3.40) & 100 & 100 & 1.53 (1.29--1.91) & 100 & 100 \\
+LLM priority & 1.69 (1.46--1.72) & 67 & 96 & 1.56 (1.25--1.86) & 92 & 93 \\
+GPU cap 50\% & 1.27 (1.22--1.29) & 30 & 76 & 1.21 (1.16--1.29) & 45 & 65 \\
+Batched GPU cap 50\% & 1.22 (1.20--1.38) & 32 & 81 & 1.17 (1.11--1.21) & 65 & 81 \\
+GPU cap 25\% & 1.17 (1.11--1.20) & 24 & 75 & 1.08 (1.08--1.12) & 31 & 58 \\
+Block background LLM & 1.04 (1.03--1.11) & 2 & 66 & 0.98 (0.97--1.00) & 0 & 48 \\
+\bottomrule
+\end{tabular}
+\caption{Interactive slowdown (median and range over three request samples),
+and background and total work as a percentage of Unscheduled.}
+\label{tab:frontier}
+\end{table}
+
+Under Unscheduled the interactive agent is 2.9$\times$ slower than alone on
+the M4 an,d 1.5$\times$ on the GB10 (Table~\ref{tab:frontier}). LLM priority
+cuts this to 1.7$\times$ on the M4 while keeping 96\% of the total work, but
+does nothing on the GB10. Capping background GPU time during the interactive
+agent's tools brings both machines to 1.1--1.3$\times$, and the cap $b$ sets
+the trade-off. Batched GPU cap at 50\% keeps the most total work among these,
+81\% on both machines, and on the GB10 it beats the plain 50\% cap on both
+slowdown and background work in every sample. Blocking background model work
+entirely makes the interactive agent as fast as alone but keeps only 48--66\%
+of the total work.
+
+\begin{table}[htbp]
+\centering\small
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+ & Interactive agent's & Alone & Unsched- & LLM & Batched GPU & GPU cap & Block back- \\
+ & time (s) & & uled & priority & cap 50\% & 25\% & ground LLM \\
+\midrule
+M4 & model steps & 499 & 1577 & 598 & 563 & 562 & 532 \\
+ & tools & 345 & 869 & 731 & 482 & 415 & 349 \\
+\midrule
+GB10 & model steps & 129 & 208 & 134 & 135 & 132 & 130 \\
+ & tools & 333 & 531 & 604 & 406 & 372 & 323 \\
+\bottomrule
+\end{tabular}
+\caption{The interactive agent's time in model steps and in tools, summed over
+the three request samples.}
+\label{tab:breakdown}
+\end{table}
+
+\paragraph{Where the interactive agent's time goes.} Table~\ref{tab:breakdown}
+shows that LLM priority removes most of the interactive agent's extra model
+time but not its extra tool time. Background agents that wait during its model
+steps all decode during its tools instead. On the GB10 this makes its tools
+slower, from 531 to 604\,s, which cancels the gain. Only limiting background
+GPU work during its tools brings tool time back near alone.
+
+\paragraph{Why the M4 and the GB10 differ.}
+\label{sec:power}
+On the M4, GPU work takes power from the CPU (Figure~\ref{fig:power}, left). As GPU
+power rises from 0 to 13\,W for decode and 17\,W for prefill, the performance
+cores slow from 4.0 to 3.4 and 2.6\,GHz, and a fixed CPU loop slows to match.
+Heat makes this worse over minutes (Figure~\ref{fig:power}, right). This is also why
+capping background GPU time helps, since it caps GPU power. The GB10 keeps its
+CPU at 3.9\,GHz under any GPU load, and its interference comes from memory
+bandwidth instead, which only hurts tools that use memory heavily.
+
+\begin{figure}[htbp]
+\centering
+\begin{minipage}[b]{0.58\linewidth}\centering
+\includegraphics[width=\linewidth]{figs/power_m4.pdf}
+\end{minipage}\hfill
+\begin{minipage}[b]{0.4\linewidth}\centering
+\includegraphics[width=\linewidth]{figs/heat_m4.pdf}
+\end{minipage}
+\caption{M4. Left, GPU power, performance-core clock speed, and the time of a
+fixed CPU loop, alone and next to continuous decode or prefill. Right, the time
+of the same loop over nine minutes of continuous prefill, relative to alone.}
+\label{fig:power}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\linewidth]{figs/tools_under_llm.pdf}
+\caption{Synthetic and real tools next to a server kept busy with decode or
+prefill. Tools use four threads, medians of three runs. The GB10 has no
+compile bar because it has no \code{clang++}.}
+\label{fig:realtools}
+\end{figure}
+
+\paragraph{Real programs.} Real programs suffer as much as the synthetic tools
+(Figure~\ref{fig:realtools}). On the M4, next to decode, a \code{cmake} build
+runs 3.2$\times$ slower and \code{pytest} 2.2$\times$, against 2.3--2.9$\times$
+for the synthetic tools. On the GB10 real programs slow down 1.2--1.6$\times$,
+and prefill, which draws the most power, hurts them less than decode, as
+expected on a machine limited by bandwidth rather than power.
+
+Overall, Batched GPU cap at 50\% brings the interactive agent to about
+1.2$\times$ its time alone on both machines while keeping 81\% of the total
+work.
+
+\subsection{Overheads}
+\label{sec:overheads}
+
+Finally, we check that our measurements and policies have little overhead themselves.
+Requesting responses in chunks costs 0--4\% of decode throughput on the M4 and
+0.3--2.4\% on the GB10 (with 32-token chunks), and up to 10\% for background agents (with the 8-token chunks). Therefore, background work may be underestimated. 
+Copying KV caches stalls all slots for 0.4--1.8\,s per copy, under 10\% of the total time. 
+None of these costs is significant enough to change the conclusion of our comparisons above.
+
+\subsection{What are the bottlenecks}
+
+Total throughput across agents is limited by memory bandwidth during decode. Every agent's KV cache must be read on every step, and scheduling cannot reduce that cost. 
+Memory capacity matters when the KV caches do not all fit. In our experiments, offloading idle agents recovers most of the loss. 
+The interactive agent's latency is limited by the power budget (on the M4) or by memory bandwidth (on the GB10). To reduce the latency, the total work always suffers. 
+Unified memory is what causes these effects to appear. On a discrete GPU, tools and decode would typically share neither memory nor power.
+
+\subsection{Limitations}
+
+\begin{itemize}
+\item Our tools are synthetic or only a small set of real programs.
+\item Conversations are scaled down to fit an 8-billion-parameter model.
+\item The M4 results are noisy because of heat and background software.
+\item We did not explore a policy that detects contention on the fly.
+\item The slot limit on the 128\,GB GB10 is imposed by us, not the hardware. This limit imitates running out of memory with a larger model, longer conversations, or a laptop with 24 GB memory, which only 2 or 3 agents with 32k-token conversations could fit.
+\end{itemize}
+
+% ===========================================================================
+\section{Conclusion}
+
+Memory bandwidth limits the throughput of running many coding agents on one
+unified-memory machine. A policy that only decides when tools run cannot beat
+simply running everything at once, since running a tool parallel to decode
+always gets more done than taking turns even though there are contentions.
+However, scheduling does pay off in two other scenarios. When agents do not all
+fit in memory, offloading idle agents' KV caches raises throughput on the GB10.
+Even with few slots, offloading can recover most of the gap to having slots for
+every agent. When an agent is interactive, most of its slowdown comes from
+background GPU work slowing foreground tools, either through the power budget
+on the M4 or the memory bandwidth on the GB10. Giving priority to foreground
+agent model work is nearly free and reduces its slowdown on the M4, but it is
+not effective on the GB10. Capping background GPU time during foreground tools
+brings both machines close to running alone, and running the capped work in
+batches keeps the most total work. Finally, limiting the resource for a tool
+instead of pausing it can increase total progress, but only when the tool could
+not use that resource anyway (a resources it shares with the model is already
+used up)
+
+
+
+% ===========================================================================
+{\small
+\begin{thebibliography}{99}
+\bibitem{tracelab} K.~Zhu, M.~Jacob, C.~Ma, Y.~Pan, S.~Wang, A.~Krishnamurthy,
+  B.~Kasikci. \emph{TraceLab: Characterizing Coding Agent Workloads for LLM
+  Serving.} arXiv:2606.30560, 2026. \url{https://github.com/uw-syfi/TraceLab}.
+\bibitem{llamacpp} G.~Gerganov et al. \emph{llama.cpp.}
+  \url{https://github.com/ggml-org/llama.cpp}.
+\bibitem{orca} G.-I.~Yu, J.~S.~Jeong, G.-W.~Kim, S.~Kim, B.-G.~Chun.
+  \emph{Orca: A Distributed Serving System for Transformer-Based Generative
+  Models.} OSDI 2022.
+\bibitem{conveyor} Y.~Xu, X.~Kong, T.~Chen, D.~Zhuo. \emph{Conveyor: Efficient
+  Tool-Aware LLM Serving with Tool Partial Execution.} arXiv:2406.00059, 2024.
+\bibitem{paste} Y.~Sui, H.~Zhao, R.~Ma, Z.~He, H.~Wang, J.~Li, Y.~Yang.
+  \emph{Act While Thinking: Accelerating LLM Agents via Pattern-Aware
+  Speculative Tool Execution.} arXiv preprint, 2026.
+\bibitem{llmcompiler} S.~Kim, S.~Moon, R.~Tabrizi, N.~Lee, M.~W.~Mahoney,
+  K.~Keutzer, A.~Gholami. \emph{An LLM Compiler for Parallel Function Calling.}
+  arXiv:2312.04511, 2023.
+\bibitem{sereno} T.~Xin, X.~Shi, M.~Dong, Z.~Mi. \emph{Inference in the
+  Shadows: Taming Memory Bandwidth Contention in Mobile LLM Inference with
+  Sereno.} OSDI 2026.
+\bibitem{edgeagent} Y.~Long, Y.~Wei, K.~Wu, J.~Wei, D.~Huang, J.~Du.
+  \emph{EdgeAgent: Orchestrating On-Device LLM Inference for End-User
+  Multi-Agent Systems on CPU-GPU Unified Memory Architectures.}
+  arXiv:2610.03394, 2026.
+\bibitem{bubbleup} J.~Mars, L.~Tang, R.~Hundt, K.~Skadron, M.~L.~Soffa.
+  \emph{Bubble-Up: Increasing Utilization in Modern Warehouse Scale Computers
+  via Sensible Co-locations.} MICRO 2011.
+\end{thebibliography}}
+
+% ===========================================================================
+\section*{Work by Each Student and Distribution of Credit}
+
+We designed the project and wrote this report together. Most parts had input from both of us.
+
+\paragraph{Jerry Chen} GB10 set up and ran all experiments on it. He found that our original policies starved the background agents and that short tools were mistimed. The project website is updated by him.
+
+\paragraph{Ethan Chiu} defined the workload model and request grouping from the trace. Added the replay runtime, synthetic tools and profiler. He ran the M4 experiments, designed the interactive-agent setting and its policies.
+
+\paragraph{Credit.} 50\%--50\%.
+
+\end{document}
