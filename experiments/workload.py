@@ -1,9 +1,9 @@
-"""Trace analysis: request shape, tool-time tail, single-agent headroom, request groups.
+"""Trace statistics: request shape, the tool-time tail, single-agent headroom, and
+request groups.
 
     uv run experiments/workload.py
 
-Writes results/workload/{request_shape,tool_categories,headroom,strata_gb10,strata_m4}.csv
-and tool_tail.png.
+Writes results/workload/.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from agentsched.plot import SERIES, plt, save
 from agentsched.traces import category, load_steps, tool_calls
 
 OUT = ROOT / "results/workload"
-CAP_S = 1800      # longer gaps are idle time (a sleeping laptop, an unattended prompt)
+CAP_S = 1800      # longer gaps are idle time, such as a sleeping laptop
 
 
 def request_shape(steps: pd.DataFrame) -> pd.DataFrame:
@@ -44,7 +44,7 @@ def tool_table(tc: pd.DataFrame) -> pd.DataFrame:
 
 
 def tail_figure(tc: pd.DataFrame) -> None:
-    """Share of calls vs share of tool time: a few long calls dominate."""
+    """Plot the share of tool time held by the longest calls."""
     s = np.sort(tc.tool_wall_latency_ms.dropna().to_numpy() / 1000)[::-1]
     call_frac = np.arange(1, len(s) + 1) / len(s)
     time_frac = np.cumsum(s) / s.sum()
@@ -85,7 +85,7 @@ def main() -> None:
     for name, speed in [("gb10", w.GB10), ("m4", w.M4)]:
         tables[f"strata_{name}"] = w.summary(w.features(steps, speed))
     for name, t in tables.items():
-        by_row = name == "tool_categories" or name.startswith("strata")   # named index
+        by_row = name == "tool_categories" or name.startswith("strata")
         fmt = "%.3f" if name == "request_shape" else "%.4f"
         t.to_csv(OUT / f"{name}.csv", float_format=fmt, index=by_row)
         print(f"== {name}\n{t.round(3).to_string()}\n")

@@ -1,9 +1,6 @@
-"""A pandas script typical of agent data tasks: build, join, group, sort.
+"""A pandas data task: build two tables, then join, group and sort them <passes> times.
 
     python pandas_job.py <million rows> [passes]
-
-Builds the tables once, then runs the join/group/sort pipeline <passes> times.
-The work is fixed, so under contention the run takes longer.
 """
 
 import sys

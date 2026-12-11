@@ -1,18 +1,11 @@
-"""What the replay's mechanisms cost: chunked decode, and moving a KV cache out and back.
+"""What the replay's own mechanisms cost.
 
     uv run experiments/overheads.py
 
-chunks   The replay decodes in chunks (32 tokens, 8 for background agents) so a policy
-         can hold an agent between them. Each chunk is a separate request. For 1 and 3
-         streams on a 2k-token cached context, decode 256 tokens per stream in one
-         request or in chunks, and record the total tokens/s.
-kv_copy  For each context length L on a 2-slot server: prefill L tokens (what Drop pays
-         when the agent returns), save the slot to disk, restore it into the other slot,
-         and check that the next request reuses the restored cache.
-kv_stall Slot 1 streams a long decode while slot 0 saves and restores. Slot actions run
-         on the server's main loop, so the longest gap between streamed tokens is how
-         long every other agent freezes.
-Writes results/overheads/<host>/{chunks,kv_copy,kv_stall}.csv.
+chunks    Decode rate when 256 tokens are requested at once or in 32- or 8-token chunks.
+kv_copy   Time to rebuild a KV cache, save it to disk, and restore it, by context length.
+kv_stall  How long a save or restore freezes another agent's decode.
+Writes results/overheads/<host>/.
 """
 
 from __future__ import annotations
@@ -101,7 +94,7 @@ async def kv_stall(url: str, c: Client, L: int) -> list[dict]:
     await c.slot_erase(1)
     await c.complete(fresh(rng, L), 1, slot=0)
     other = fresh(rng, 512)
-    await c.complete(other, 1, slot=1)          # warm slot 1 so its stream is pure decode
+    await c.complete(other, 1, slot=1)          # prefill slot 1 first, so its stream only decodes
     task = asyncio.create_task(token_times(url, other, 400, slot=1))
     await asyncio.sleep(3.0)
     events = []

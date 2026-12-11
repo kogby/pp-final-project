@@ -1,13 +1,9 @@
-"""Load TraceLab into a per-step table: one row per LLM round.
+"""Load TraceLab into a table with one row per model step.
 
-A *request* is the span from one user message to the next. Inside a request,
-step i has
-    L_s  LLM time: round input arrives -> last event the model emits
-    T_s  tool time: last emitted event -> next round's input arrives
-The last step of a request has T_s = 0 (the next input is a human).
-
-T_s is wall time seen by the agent, so it includes harness overhead and, for
-Claude Code, any time a human spent approving a tool.
+A request runs from one user message to the next. For each step,
+    L_s  model time: from the step's input to the model's last output
+    T_s  tool time: from that output to the next step's input (0 for a request's last step)
+T_s also includes harness overhead and time a person spent approving the tool.
 """
 
 from __future__ import annotations
@@ -22,7 +18,7 @@ from agentsched import ROOT
 DB = ROOT / "data/tracelab/syfi_coding_trace.duckdb"
 CACHE = ROOT / "data/tracelab/steps.parquet"
 
-# Trace tool names by category. "human" is time a person spends answering.
+# Trace tool names by category. "human" is a person answering a question.
 CATEGORIES = {
     "shell": {"exec_command", "Bash", "shell", "shell_command", "write_stdin",
               "BashOutput", "KillShell", "local_shell"},

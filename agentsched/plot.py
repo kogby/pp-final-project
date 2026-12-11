@@ -1,4 +1,4 @@
-"""Shared matplotlib style so every figure in results/ reads as one set."""
+"""Shared matplotlib style for the figures."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
-# Categorical slots in fixed order (validated palette; first 3 pass all-pairs CVD).
 SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
 INK, INK2, GRID, SURFACE = "#0b0b0b", "#52514e", "#e4e3df", "#fcfcfb"
 

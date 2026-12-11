@@ -1,16 +1,11 @@
-"""How much does LLM work slow a CPU tool, and through which resource?
+"""How much model work slows a CPU tool, by kind of model work and server thread count.
 
-    caffeinate -i uv run experiments/tool_vs_llm.py --threads 4 1
+    caffeinate -i uv run experiments/tool_vs_llm.py
     caffeinate -i uv run experiments/tool_vs_llm.py --threads 4 --tools grep compile build test \
-        --tag real                  # real programs (needs `python -m agentsched.toolsuite setup`)
+        --tag real
 
-Times each tool alone, then while one background client keeps the server busy with
-  decode   long generations from a short prompt (bandwidth-bound GPU work)
-  prefill  fresh 4k-token prompts, one token out (compute-bound GPU work)
-for each llama-server CPU thread count. If the slowdown follows --threads, the
-cause is CPU cores (on Apple silicon the server's threads take the performance
-cores and push tools to efficiency cores); if it stays, it is the shared memory
-system. Writes results/tool_vs_llm/<host>/runs.csv.
+Each tool is timed alone, then while the server runs long decodes or fresh 4k-token
+prompts. Writes results/tool_vs_llm/<host>[-tag]/.
 """
 
 from __future__ import annotations

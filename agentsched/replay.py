@@ -1,18 +1,13 @@
-"""Multi-agent replay runtime.
+"""Replay several agents' trace requests against one llama-server.
 
-N agents share one llama-server. Each agent replays recorded TraceLab requests:
-for every step it prefills the step's new tokens, decodes exactly the recorded
-output tokens, then runs the tool work mapped from the recorded tool call.
-A Policy decides when decode chunks may start. A SlotPool decides
-which agents keep their KV cache in one of the server's S slots; with fewer
-slots than agents, an idle agent's KV is dropped or saved to SSD (see SlotPool).
+For each step, an agent prefills the step's new tokens, decodes the recorded number of
+output tokens, then runs a tool in place of the recorded tool call. A Policy decides
+when each agent's model work may run. A SlotPool decides whose KV cache stays on the
+server when there are fewer slots than agents.
 
-Tools are matched by *work*, not time: a call of recorded duration D runs the k
-units of fixed work whose calibrated alone time s0 + k*u is closest to D, so
-contention stretches it (toolsuite.Cost). A call shorter than s0 + u/2 cannot be
-represented by the tool and is replayed as a sleep of D; in TraceLab 60% of shell
-steps last under 2 s but they hold under 1% of shell time. Waits that contention
-cannot slow (web, human, subagent) are plain sleeps.
+A tool call of recorded duration D runs the amount of work that takes about D seconds
+alone, so contention makes it take longer. Calls too short for any tool, and waits on
+the web, subagents or a person, are replayed as sleeps.
 """
 
 from __future__ import annotations
@@ -37,43 +32,41 @@ from agentsched.toolsuite import TOOLS, Cost
 class Step:
     new_tokens: int
     out_tokens: int
-    tool: str | None        # suite tool name, or "sleep"
-    reps: int = 0           # tool work units (or sleep seconds * 1000 for "sleep")
-    cat: str = ""           # trace tool category ("shell", "web", "human", ...)
-    dur_s: float = 0.0      # recorded duration after caps; known only to the oracle
+    tool: str | None        # tool name, or "sleep"
+    reps: int = 0           # work units, or milliseconds for "sleep"
+    cat: str = ""           # trace tool category, e.g. "shell" or "web"
+    dur_s: float = 0.0      # recorded duration after caps; only Oracle offload reads it
 
 
 @dataclass
 class Request:
     rid: int
     steps: list[Step]
-    gap_s: float = 0.0      # human think time before the session's next request
+    gap_s: float = 0.0      # time before the session's next request
 
 
 @dataclass
 class Shape:
-    """How trace requests are rescaled to fit a local model and a time budget."""
-    ctx_cap: int = 8192          # compact the context when it would exceed this
-    summary_tokens: int = 1024   # context size right after compaction
-    system_tokens: int = 2048    # prefill of the first step of a session
-    max_new: int = 2048          # cap on tokens appended per step
-    max_out: int = 512           # cap on tokens decoded per step
-    max_tool_s: float = 30.0     # cap on one recorded tool duration
-    time_scale: float = 1.0      # multiply recorded tool durations
-    max_human_s: float = 0.0     # replay human waits (as sleeps) up to this; 0 = drop them
-    max_gap_s: float = 0.0       # replay gaps between a session's requests up to this
+    """How trace requests are scaled down to fit a local model."""
+    ctx_cap: int = 8192          # shrink the context when it would pass this
+    summary_tokens: int = 1024   # context size after shrinking
+    system_tokens: int = 2048    # prompt size of a session's first step
+    max_new: int = 2048          # most new tokens per step
+    max_out: int = 512           # most decoded tokens per step
+    max_tool_s: float = 30.0     # longest tool call
+    max_human_s: float = 0.0     # longest wait on a person; 0 drops them
+    max_gap_s: float = 0.0       # longest gap between a session's requests
 
 
-# Which suite tools replay each trace category ("sleep" = a plain wait). Shell calls
-# use the 8M-row pandas job: its 0.33 s units fit short calls better than 1.1 s units,
-# and N agents running it at once need 0.85 GB each instead of 2.4 GB.
+# The tools that replay each trace category. Shell calls use the smaller pandas job,
+# which fits short calls better and needs less memory per agent.
 TOOLMIX = {"shell": ["spin", "stream", "pandas-small"], "read": ["spin"], "edit": ["sleep"]}
 TOOL_NAMES = {t for v in TOOLMIX.values() for t in v}
 
 
 def build_requests(steps: pd.DataFrame, request_ids, tool_s: dict[str, Cost],
                    shape: Shape, seed: int = 0) -> list[Request]:
-    """Turn trace requests into replayable scripts. tool_s: each tool's calibrated Cost."""
+    """Turn trace requests into scripts to replay. tool_s holds each tool's Cost."""
     rng = random.Random(seed)
     gaps = request_gaps(steps) if shape.max_gap_s > 0 else {}
     out = []
@@ -86,12 +79,12 @@ def build_requests(steps: pd.DataFrame, request_ids, tool_s: dict[str, Cost],
             tool, reps, cat, d = None, 0, "", 0.0
             if not r.is_last and r.T_s > 0 and r.human_wait and shape.max_human_s > 0:
                 cat = "human"
-                d = min(r.T_s, shape.max_human_s) * shape.time_scale
+                d = min(r.T_s, shape.max_human_s)
                 tool, reps = "sleep", int(d * 1000)
             elif not r.is_last and r.T_s > 0 and not r.human_wait:
                 tools = r.tools if hasattr(r.tools, "__len__") else []
                 cat = category(tools[0]) if len(tools) else "shell"
-                d = min(r.T_s, shape.max_tool_s) * shape.time_scale
+                d = min(r.T_s, shape.max_tool_s)
                 choices = TOOLMIX.get(cat, ["sleep"])
                 tool = rng.choice(choices)
                 if tool != "sleep":
@@ -100,17 +93,17 @@ def build_requests(steps: pd.DataFrame, request_ids, tool_s: dict[str, Cost],
                     if reps >= 1:
                         d = c.wall(reps)
                     else:
-                        tool = "sleep"      # shorter than the tool can be: a plain wait
+                        tool = "sleep"      # too short for the tool
                 if tool == "sleep":
                     reps = int(d * 1000)
             script.append(Step(new, outt, tool, reps, cat, d))
-        gap = min(gaps.get(int(rid), 0.0), shape.max_gap_s) * shape.time_scale
+        gap = min(gaps.get(int(rid), 0.0), shape.max_gap_s)
         out.append(Request(int(rid), script, gap))
     return out
 
 
 def request_gaps(steps: pd.DataFrame) -> dict[int, float]:
-    """Seconds from a request's last output to the next request's first input, same session."""
+    """Seconds between each request and the next one in the same session."""
     first = steps.groupby("request_id").agg(session=("session_id", "first"), t_in=("t_in", "min"),
                                             t_out=("t_out", "max")).sort_index()
     nxt_same = first.session.eq(first.session.shift(-1))
@@ -129,7 +122,7 @@ def sample_requests(steps: pd.DataFrame, n: int, seed: int = 0, min_tools: int =
 
 
 class Policy:
-    """Scheduling hooks. The default is Unscheduled: never wait."""
+    """Scheduling hooks. This base class never waits (Unscheduled)."""
 
     def __init__(self):
         self.running: dict[int, str] = {}   # agent -> tool currently running
@@ -138,7 +131,7 @@ class Policy:
         pass
 
     def after_chunk(self, agent: int) -> None:
-        """Called when the chunk admitted by before_chunk has finished."""
+        """Called when the chunk let through by before_chunk has finished."""
 
     def tool_start(self, agent: int, tool: str) -> None:
         self.running[agent] = tool
@@ -156,16 +149,13 @@ class Policy:
         return default
 
     def prefill_piece(self, agent: int) -> int:
-        """Send this agent's new prompt tokens in pieces of this size (0 = at once)."""
+        """Prefill this agent's new tokens in pieces of this size (0 sends them at once)."""
         return 0
 
 
 class Pause(Policy):
     """Always-pause: hold decode chunks while a tool runs, up to max_wait_s per chunk.
-
-    heavy limits the pause to those tools (Selective-pause); None pauses for every tool
-    except sleep.
-    """
+    With heavy, hold only for those tools (Selective-pause)."""
 
     def __init__(self, heavy: set[str] | None = None, max_wait_s: float = 2.0):
         super().__init__()
@@ -195,26 +185,23 @@ class Pause(Policy):
             self.idle.set()
 
 
-# Tools whose interference profile shows they slow decode (GB10: stream slows decode
-# 1.45x; spin and pandas stay within 5%). Selective-pause pauses only for these.
+# Tools whose interference profile shows they slow decode.
 SLOWS_DECODE = {"stream"}
-# Tools that use the CPU or memory hard enough to be slowed by GPU work.
+# Tools that GPU work slows down.
 HEAVY_TOOLS = {"spin", "stream", "pandas", "pandas-small"}
 
 
 class Foreground(Policy):
-    """One interactive agent (agent 0) and background agents that fill its gaps.
+    """One interactive agent (agent 0) and background agents.
 
-    While the interactive agent is in a model step, background agents start no new
-    chunks (LLM priority). Background agents decode in short chunks and prefill in
-    pieces, so they yield quickly. While the interactive agent runs a heavy tool,
-    background model work is limited by one of:
-      block      no background model work (Block background LLM)
-      busy=b     one background chunk at a time, and after a chunk that took t seconds
-                 the next waits t*(1-b)/b, so the GPU is busy at most a fraction b
-                 (GPU cap b)
-      gang_s     with busy: chunks that ask within gang_s of the first join its burst,
-                 so they decode as one batch (Batched GPU cap b)
+    Background agents start no model work while the interactive agent is in a model
+    step (LLM priority), and they work in small pieces so they give way quickly. While
+    the interactive agent runs a heavy tool, background model work is also limited:
+      block    none at all (Block background LLM)
+      busy=b   one chunk at a time, then a pause, so the GPU is busy at most a
+               fraction b of the time (GPU cap b)
+      gang_s   with busy, chunks that start within gang_s of each other run together
+               as one batch (Batched GPU cap b)
     """
 
     def __init__(self, block: bool = False, busy: float | None = None,
@@ -224,11 +211,11 @@ class Foreground(Policy):
         self.bg_chunk, self.bg_piece = bg_chunk, bg_piece
         self.fg_llm = False
         self.fg_tool: str | None = None
-        self.inflight: set[int] = set()     # background agents running paced chunks
+        self.inflight: set[int] = set()     # background agents running a capped chunk
         self.busy_t0 = 0.0                  # start of the current burst
-        self.next_ok = 0.0                  # earliest start of the next paced burst
+        self.next_ok = 0.0                  # earliest start of the next burst
         self.cv = asyncio.Condition()
-        self.clear = asyncio.Event()        # set = background may run model work
+        self.clear = asyncio.Event()        # set when background model work may run
         self.clear.set()
 
     def _protecting(self) -> bool:
@@ -317,7 +304,7 @@ class Foreground(Policy):
             self._update()
 
 
-# Names as in the results files; report names in comments.
+# Names used in the results files, with the report's names.
 POLICIES = {
     "naive": Policy,                                              # Unscheduled
     "stagger": Pause,                                             # Always-pause
@@ -331,30 +318,25 @@ POLICIES = {
 
 # ---------------------------------------------------------------- KV residency
 
-# Tool categories by how long the agent usually stays away (TraceLab p50/p90,
-# results/workload/tool_categories.csv). read/edit/plan return in well under 2 s
-# at p90, so offloading them only thrashes; web/subagent/human have p50 >= 7 s.
+# Tool categories by how long they take in the trace: nearly all read, edit and plan
+# calls end within 2 s, while half of web, subagent and human waits last 7 s or more.
 NEVER_OFFLOAD = {"read", "edit", "plan"}
 OFFLOAD_NOW = {"web", "subagent", "human"}
 
 
 class SlotPool:
-    """N agents share S server slots; an agent holds a slot for each LLM step.
+    """N agents share S server slots. An agent needs a slot for each model step.
 
-    The mode decides what happens when an agent needs a slot and none is free:
-      resident  never evict: an agent keeps its slot until its last request ends
-                (with S < N this is an admission limit of S agents)
-      drop      evict the least recently used idle agent; it re-prefills on return
-      lru       like drop, but save the victim's KV to SSD and restore it on
-                return
-      tool      evict only agents expected to stay away: in a web/subagent/human
-                wait at once, in shell or other tools after tau seconds (ski
-                rental); never in read/edit/plan. Save to SSD, restore on return.
-      oracle    knows each tool's duration: evicts agents with >= tau left, the
-                longest first, and prefetches their KV back before the tool ends.
-
-    Slot actions run on the server's main loop, so a save or restore stalls every
-    agent's decode for its duration; that cost is part of what is measured.
+    When an agent needs a slot and none is free, the mode decides what happens:
+      resident  nothing: an agent keeps its slot until it finishes (Keep-resident)
+      drop      take the slot of the idle agent used longest ago; that agent
+                rebuilds its cache when it returns (Drop-and-recompute)
+      lru       like drop, but save the cache to disk and restore it on return
+      tool      take a slot only from an agent likely to stay away: at once for
+                web, subagent and human waits, after tau seconds for other tools,
+                never for read, edit and plan (Tool-aware offload)
+      oracle    knows each tool's duration, takes the slot of the agent with the
+                most time left, and restores it just before the tool ends
     """
     MODES = ("resident", "drop", "lru", "tool", "oracle")
 
@@ -364,12 +346,12 @@ class SlotPool:
         self.c, self.mode, self.log = client, mode, log
         self.tau, self.lead = tau_s, prefetch_lead_s
         self.free = list(range(n_slots))[::-1]
-        self.slot_of: dict[int, int] = {}       # agent -> slot holding its KV
-        self.saved: set[int] = set()            # agents whose KV is on SSD
-        self.busy: set[int] = set()             # agents in an LLM step (slot pinned)
+        self.slot_of: dict[int, int] = {}       # agent -> slot holding its cache
+        self.saved: set[int] = set()            # agents whose cache is on disk
+        self.busy: set[int] = set()             # agents in a model step
         self.idle: dict[int, tuple[float, str, float]] = {}   # agent -> (since, cat, dur_s)
         self.last_use: dict[int, float] = {}
-        self.io = asyncio.Lock()                # one residency change at a time
+        self.io = asyncio.Lock()                # one save or restore at a time
         self.changed = asyncio.Event()
         self.waiting = 0                        # agents blocked in acquire
         self.timers: list[asyncio.TimerHandle | asyncio.Task] = []
@@ -377,7 +359,7 @@ class SlotPool:
     # -- hooks called by Agent
 
     async def acquire(self, a: int, rid: int, step: int) -> int:
-        """Return a slot holding a's KV, evicting and restoring as needed."""
+        """Return a slot holding a's cache, freeing and restoring slots as needed."""
         self.idle.pop(a, None)
         w0 = self.log.now()
         self.waiting += 1
@@ -402,13 +384,13 @@ class SlotPool:
         return self.slot_of[a]
 
     def release(self, a: int) -> None:
-        """LLM step done; the agent's slot may now be taken from it."""
+        """The model step is done, so the agent's slot may be taken."""
         self.busy.discard(a)
         self.last_use[a] = self.log.now()
         self._poke()
 
     def away(self, a: int, cat: str, dur_s: float) -> None:
-        """The agent starts a tool or human wait of category cat."""
+        """The agent starts a tool call or a wait of category cat."""
         self.idle[a] = (self.log.now(), cat, dur_s)
         loop = asyncio.get_running_loop()
         if self.mode == "tool" and cat not in NEVER_OFFLOAD and cat not in OFFLOAD_NOW:
@@ -418,7 +400,7 @@ class SlotPool:
         self._poke()
 
     def leave(self, a: int) -> None:
-        """The agent has no more requests; free its slot and file."""
+        """The agent is done: free its slot and file."""
         if a in self.slot_of:
             self.free.append(self.slot_of.pop(a))
         self.saved.discard(a)
@@ -448,7 +430,7 @@ class SlotPool:
             return float("inf")
         if cat in NEVER_OFFLOAD:
             return 0.0
-        return el      # heavy tail: expected remaining grows with time already waited
+        return el      # the longer a tool has run, the longer it is likely to keep running
 
     def _victim(self, requester: int, min_left: float | None = None) -> int | None:
         idle = [a for a in self.slot_of if a not in self.busy and a != requester]
@@ -475,19 +457,18 @@ class SlotPool:
     async def _load(self, a: int, slot: int, kind: str) -> None:
         self.slot_of[a] = slot
         if a not in self.saved:
-            return      # fresh or dropped: the next completion prefills everything
+            return      # nothing saved: the next request rebuilds the cache
         t0 = self.log.now()
         r = await self.c.slot_restore(slot, self._file(a))
         self.saved.discard(a)
-        # The KV is back in the slot; drop the file and its page-cache copy.
+        # The cache is back in the slot, so delete the file.
         (SLOT_DIR / self._file(a)).unlink(missing_ok=True)
         self.log.add(agent=a, rid=-1, step=-1, kind=kind, t0=t0, t1=self.log.now(),
                      n_tokens=r["n_tokens"], bytes=r["bytes"], server_ms=r["ms"])
 
     async def _prefetch(self, a: int, after_s: float) -> None:
-        """Bring a's KV back shortly before its tool ends. Agents already blocked in
-        acquire go first; otherwise take a free slot, or swap with an idle agent that
-        will stay away longer than tau after a returns."""
+        """Restore a's cache just before its tool ends, into a free slot or the slot of an
+        agent that will stay away longer. Agents already waiting for a slot go first."""
         await asyncio.sleep(max(0.0, after_s))
         async with self.io:
             if a not in self.saved or a not in self.idle or self.waiting:
@@ -523,7 +504,7 @@ async def run_tool(tool: str, reps: int) -> None:
         await asyncio.sleep(reps / 1000)
         return
     t = TOOLS[tool]
-    # A scalable tool does all its units in one process; a fixed program runs reps times.
+    # A synthetic tool does all its units in one run; a fixed program runs reps times.
     for argv in [t.cmd(reps)] if t.n else [t.cmd()] * reps:
         if t.reset:
             r = await asyncio.create_subprocess_exec(*t.reset, cwd=t.cwd,
@@ -553,13 +534,13 @@ class Agent:
         self.rng = random.Random(aid)
 
     def _fresh(self, n: int) -> list[int]:
-        # Arbitrary in-vocabulary ids; content does not matter, only counts.
+        # Only the token count matters, so the ids are random.
         return [self.rng.randrange(1000, 30000) for _ in range(n)]
 
     async def llm_step(self, rid: int, i: int, step: Step) -> None:
         new = self._fresh(self.shape.system_tokens if not self.ctx else step.new_tokens)
         if len(self.ctx) + len(new) + step.out_tokens > self.shape.ctx_cap:
-            self.ctx = self._fresh(self.shape.summary_tokens)   # compaction
+            self.ctx = self._fresh(self.shape.summary_tokens)   # shrink the context
             self.log.add(agent=self.aid, rid=rid, step=i, kind="compact", t0=self.log.now(),
                          t1=self.log.now())
         self.ctx += new
@@ -573,8 +554,8 @@ class Agent:
             self.pool.release(self.aid)
 
     async def _prefill_pieces(self, rid: int, i: int, slot: int, n_new: int) -> None:
-        """Prefill all but the last piece of the new tokens in policy-sized pieces, each
-        behind before_chunk, so the scheduler can preempt between pieces."""
+        """Prefill the new tokens in pieces if the policy asks, so it can pause the agent
+        between pieces. The last piece is sent with the first decode chunk."""
         piece = self.pol.prefill_piece(self.aid)
         if piece <= 0 or n_new <= piece:
             return
@@ -659,12 +640,10 @@ async def replay(url: str, per_agent: list[list[Request]], policy: Policy, shape
                  chunk: int | None = 32, n_slots: int | None = None,
                  offload: str = "resident", tau_s: float = 2.0,
                  background: bool = False) -> pd.DataFrame:
-    """Run one agent per entry of per_agent; returns the event log.
+    """Run one agent per entry of per_agent and return the event log.
 
-    n_slots: server slots (default one per agent). offload: SlotPool mode used when
-    agents outnumber slots; the server needs --slot-save-path for lru/tool/oracle.
-    background: agent 0 is the foreground; the others repeat their requests until
-    it finishes and are then cancelled (unfinished steps are not logged).
+    n_slots defaults to one per agent. offload is the SlotPool mode. With background,
+    the other agents repeat their requests until agent 0 finishes, then stop.
     """
     log = Log()
     client = Client(url)
@@ -689,7 +668,7 @@ async def replay(url: str, per_agent: list[list[Request]], policy: Policy, shape
 
 
 def tokens_match(solo: pd.DataFrame, log: pd.DataFrame) -> bool:
-    """Correctness: every step decodes the same number of tokens as in the solo run."""
+    """Check that every step decoded as many tokens as in the solo run."""
     def per_step(d):
         d = d[d.kind.isin(["prefill", "decode"])]
         return d.groupby(["rid", "step"]).n_decode.sum()

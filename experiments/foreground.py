@@ -1,13 +1,13 @@
-"""One interactive agent plus background agents: how much background work is free?
+"""One interactive agent with background agents: how much background work can run
+without slowing the interactive agent?
 
     caffeinate -i uv run experiments/foreground.py --seed 0 --tag fg2-r0
 
-The interactive agent (agent 0) replays its requests while background agents repeat
-theirs until it finishes. It first replays them alone, which gives its latency baseline
-and the token rates used to count work. Work is measured in seconds of running alone:
-tokens at the solo rates plus recorded tool time. Requests are picked with the M4 model
-speed on every machine, so every machine replays the same requests.
-Writes results/foreground/<host>[-tag]/{config.json, summary.csv, log_<policy>_bg<k>.csv}.
+The interactive agent first replays its requests alone. Then it replays them under each
+policy while three background agents repeat theirs. Work is counted in seconds of
+running alone. Requests are picked with the M4's model speed, so both machines replay
+the same requests.
+Writes results/foreground/<host>[-tag]/.
 """
 
 from __future__ import annotations

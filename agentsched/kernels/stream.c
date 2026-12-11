@@ -1,10 +1,9 @@
-// STREAM-style triad a[i] = b[i] + s*c[i] across T threads.
-// Used as a synthetic "bandwidth hog" tool and as a bandwidth probe.
+// Memory-streaming kernel: a[i] = b[i] + s*c[i], split across threads.
 //
 //   stream <threads> <MiB per array> <passes>
-// Each thread sweeps its slice of the arrays <passes> times. The work is fixed, so
-// under contention the run takes longer. Prints achieved GB/s over the sweeps
-// (3 arrays * 8 B per element per pass) and the sweep time.
+//
+// Each thread sweeps its part of the arrays <passes> times and the program prints the
+// bandwidth it reached.
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,7 +27,7 @@ static void *run(void *p) {
   for (size_t i = 0; i < j->n; i++) { j->b[i] = 1.0; j->c[i] = 2.0; j->a[i] = 0.0; }
   double t0 = now();
   for (long k = 0; k < j->passes; k++) {
-    double s = 3.0 + (double)k;  // differs per pass, so passes cannot be folded
+    double s = 3.0 + (double)k;  // changes every pass, so the compiler cannot merge passes
     for (size_t i = 0; i < j->n; i++) j->a[i] = j->b[i] + s * j->c[i];
   }
   j->secs = now() - t0;
