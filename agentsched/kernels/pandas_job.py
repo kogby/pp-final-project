@@ -1,7 +1,5 @@
-"""A pandas data task: build two tables, then join, group and sort them <passes> times.
-
-    python pandas_job.py <million rows> [passes]
-"""
+# fake data-science job: join + groupby + sort, repeated
+# usage: python pandas_job.py <million rows> [passes]
 
 import sys
 import time

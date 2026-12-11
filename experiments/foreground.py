@@ -1,13 +1,11 @@
-"""One interactive agent with background agents: how much background work can run
-without slowing the interactive agent?
+"""One interactive (fg) agent + background agents. How much bg work can we fit in
+without slowing down the fg agent?
 
-    caffeinate -i uv run experiments/foreground.py --seed 0 --tag fg2-r0
+uv run experiments/foreground.py --seed 0 --tag fg2-r0
 
-The interactive agent first replays its requests alone. Then it replays them under each
-policy while three background agents repeat theirs. Work is counted in seconds of
-running alone. Requests are picked with the M4's model speed, so both machines replay
-the same requests.
-Writes results/foreground/<host>[-tag]/.
+fg agent runs alone first (baseline), then under each policy with 3 bg agents looping.
+"work" = seconds it would take alone. Requests are picked using M4 speeds so both
+machines replay the same ones. Output: results/foreground/<host>[-tag]/
 """
 
 from __future__ import annotations

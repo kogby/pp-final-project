@@ -1,13 +1,10 @@
-"""Does GPU work slow the CPU through the shared power and heat budget?
+"""Does GPU work slow down the CPU via the shared power/thermal budget?
 
-    macOS:  sudo -v && caffeinate -i uv run experiments/power_check.py
-    Linux:  uv run experiments/power_check.py
-    both:   uv run experiments/power_check.py --heat
+sudo -v && uv run experiments/power_check.py   (mac, powermetrics needs root)
+uv run experiments/power_check.py --heat
 
-By default a 2 s CPU loop runs alone, beside decode, and beside prefill, while CPU and
-GPU clocks and power are sampled. Writes results/power_check/<host>/.
-With --heat the loop runs for 60 s alone, 8 min beside prefill, then 90 s alone, to see
-whether its slowdown grows as the machine heats up. Writes results/heat_check/<host>/.
+Default: time a ~2s CPU loop alone / next to decode / next to prefill while sampling
+clocks and power. --heat: 60s alone, 8 min next to prefill, 90s alone again.
 """
 
 from __future__ import annotations
@@ -57,7 +54,7 @@ def parse_powermetrics(text: str) -> pd.DataFrame:
 
 
 def linux_sampler(stop: threading.Event, rows: list) -> None:
-    """CPU clocks, temperature and GPU power and clock every 500 ms."""
+    # every 500ms: cpu freq, temp, gpu power/clock
     freqs = glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq")
     temps = glob.glob("/sys/class/thermal/thermal_zone*/temp")
     while not stop.is_set():
@@ -76,7 +73,6 @@ def linux_sampler(stop: threading.Event, rows: list) -> None:
 
 async def phase(url: str, name: str, mode: str, seconds: float, spin: bool, units: int,
                 rows: list) -> None:
-    """Run the loop back to back (or idle) for `seconds` while the server does `mode`."""
     stop = asyncio.Event()
     bg = asyncio.create_task(busy(url, mode, stop)) if mode != "none" else None
     t0 = time.time()
@@ -112,7 +108,7 @@ def main() -> None:
         raise SystemExit("run `sudo -v` first: powermetrics needs root")
     out = ROOT / ("results/heat_check" if a.heat else "results/power_check") / host()
     out.mkdir(parents=True, exist_ok=True)
-    units = max(1, round(2.0 / calibrate({"spin"})["spin"].u))      # 2 s per run
+    units = max(1, round(2.0 / calibrate({"spin"})["spin"].u))  # ~2s per run
 
     samples: list = []
     raw = out / "powermetrics.txt"

@@ -1,9 +1,8 @@
-"""Load TraceLab into a table with one row per model step.
+"""TraceLab -> one row per model step.
 
-A request runs from one user message to the next. For each step,
-    L_s  model time: from the step's input to the model's last output
-    T_s  tool time: from that output to the next step's input (0 for a request's last step)
-T_s also includes harness overhead and time a person spent approving the tool.
+L_s = model time (step input -> last output)
+T_s = tool time (last output -> next input, 0 for the last step of a request).
+      includes harness overhead and permission prompts
 """
 
 from __future__ import annotations
@@ -18,7 +17,7 @@ from agentsched import ROOT
 DB = ROOT / "data/tracelab/syfi_coding_trace.duckdb"
 CACHE = ROOT / "data/tracelab/steps.parquet"
 
-# Trace tool names by category. "human" is a person answering a question.
+# "human" = the agent asked the user something
 CATEGORIES = {
     "shell": {"exec_command", "Bash", "shell", "shell_command", "write_stdin",
               "BashOutput", "KillShell", "local_shell"},
@@ -72,7 +71,7 @@ def build_steps(db: Path = DB) -> pd.DataFrame:
     con = duckdb.connect(str(db), read_only=True)
     df = con.execute(STEPS_SQL).df()
 
-    # A request starts at the first round of a session or at any user turn.
+    # new request at every user turn
     first = df.session_id.ne(df.session_id.shift())
     df["request_id"] = (first | df.is_user_turn).cumsum() - 1
     df["step"] = df.groupby("request_id").cumcount()

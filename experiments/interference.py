@@ -1,15 +1,13 @@
-"""Interference profiles: how much a tool and decode slow each other.
+"""Interference profiles: how much a tool and decode slow each other down.
 
-    uv run experiments/interference.py --tools sleep spin stream pandas-small
-    uv run experiments/interference.py --tools grep compile build test --tag real
-    uv run experiments/interference.py --tools stream stream-4 stream-2 stream-1 --tag threadcap
+uv run experiments/interference.py --tools sleep spin stream pandas-small
+uv run experiments/interference.py --tools grep compile build test --tag real
+uv run experiments/interference.py --tools stream stream-4 stream-2 stream-1 --tag threadcap
 
-With B sequences decoding on the server, each tool is timed alone and then with decode:
-  tool_slowdown   = tool time with decode / tool time alone
-  decode_slowdown = decode tokens/s alone / decode tokens/s with the tool
-Decode alone is the mean of the windows just before and after the tool, so slow drift
-from heat cancels. --pin TOOL=CPU runs a tool on one core with taskset (Linux).
-Writes results/interference/<host>[-tag]/.
+tool_slowdown = tool time w/ decode / tool time alone
+decode_slowdown = decode tok/s alone / decode tok/s w/ tool
+"decode alone" is averaged over windows before + after the tool, to cancel out drift
+(the M4 heats up). --pin TOOL=CPU pins a tool with taskset (linux only).
 """
 
 from __future__ import annotations
@@ -28,21 +26,21 @@ from agentsched import ROOT, host
 from agentsched.llm import Client, server
 from agentsched.toolsuite import TOOLS
 
-CTX = 2048      # context of each decoding agent
-CHUNK = 16      # tokens per request, for fine-grained rate samples
-MIN_S = 4.0     # short tools repeat until a measurement lasts this long
-BASE_S = 6.0    # seconds of decode-only measurement before and after each tool
+CTX = 2048
+CHUNK = 16  # small chunks -> finer rate samples
+MIN_S = 4.0  # repeat short tools (rg) until they take at least this long
+BASE_S = 6.0  # decode-only window before/after each tool
 
 
 def run(name: str, pins: dict[str, int], k: int | None = None) -> tuple[float, int]:
-    """Total time of k back-to-back runs, and k. With k=None, use enough runs to last MIN_S."""
+    # k=None: pick k so the runs last at least MIN_S
     t = TOOLS[name]
     cmd = t.cmd()
     if name in pins:
         cmd = ["taskset", "-c", str(pins[name]), *cmd]
 
     def once() -> float:
-        if t.reset:         # e.g. cmake clean, so every build does the same work
+        if t.reset:
             subprocess.run(t.reset, cwd=t.cwd, capture_output=True)
         t0 = time.perf_counter()
         subprocess.run(cmd, cwd=t.cwd, capture_output=True)
@@ -57,13 +55,13 @@ def run(name: str, pins: dict[str, int], k: int | None = None) -> tuple[float, i
 
 
 class Decoders:
-    """B sequences decoding nonstop, recording (start, end, tokens) for each request."""
+    """b sequences decoding nonstop, logs (start, end, n_tokens) per request"""
 
     def __init__(self, url: str, b: int):
         self.c, self.b = Client(url), b
         self.samples: list[tuple[float, float, int]] = []
         self.stop = False
-        self.go = asyncio.Event()   # cleared = paused
+        self.go = asyncio.Event()  # cleared = paused
         self.go.set()
         self.inflight = 0
 
@@ -83,7 +81,7 @@ class Decoders:
             await asyncio.sleep(0.05)
 
     def rate(self, t0: float, t1: float) -> float:
-        """Decode tokens/s in [t0, t1]; a request counts in proportion to its overlap."""
+        # requests partly inside [t0, t1] count proportionally
         tok = sum(n * max(0.0, min(b, t1) - max(a, t0)) / (b - a)
                   for a, b, n in self.samples if b > a)
         return tok / (t1 - t0)
@@ -96,7 +94,7 @@ class Decoders:
 async def measure(url: str, b: int, tools: list[str], pins: dict[str, int]) -> list[dict]:
     dec = Decoders(url, b)
     task = asyncio.create_task(dec.run())
-    while len(dec.samples) < 3 * b:     # wait until every sequence is decoding
+    while len(dec.samples) < 3 * b:  # wait for warmup
         await asyncio.sleep(0.5)
     await asyncio.sleep(3)
     rows = []
@@ -136,7 +134,7 @@ def main() -> None:
 
     alone = {name: statistics.median(run(name, pins)[0] for _ in range(3)) for name in a.tools}
     rows = []
-    for r in range(a.rounds):           # rounds outermost, so drift spreads across them
+    for r in range(a.rounds):  # rounds on the outside so drift is spread out
         for b in a.batch:
             with server(b, CTX + 4096, log=out / f"server_B{b}_r{r}.log") as url:
                 rows += [{"round": r, **row} for row in asyncio.run(measure(url, b, a.tools, pins))]

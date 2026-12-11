@@ -2,12 +2,6 @@
 
 Most tool time sits in a few requests, so requests are grouped by their share of tool
 time and experiments sample from a group.
-
-Headroom is the share of time one agent could hide by overlapping its own model steps
-(L_i) with its tool calls (T_i), summed over the trace:
-    one-step   H1 = sum_i min(L_i, T_i)        / sum_i (L_i + T_i)
-    unlimited  Hu = min(sum_i L_i, sum_i T_i)  / sum_i (L_i + T_i)
-The speedup is at most 1 / (1 - H).
 """
 
 from __future__ import annotations
@@ -20,14 +14,13 @@ import pandas as pd
 
 from agentsched.traces import category
 
-MACHINE_TOOLS = {"shell", "read", "edit", "plan", "other", "mcp"}  # run on this machine
-WAIT_TOOLS = {"web", "subagent"}                                  # wait on something remote
+MACHINE_TOOLS = {"shell", "read", "edit", "plan", "other", "mcp"}  # run locally
+WAIT_TOOLS = {"web", "subagent"}  # remote
 
 
 @dataclass(frozen=True)
 class Speed:
-    """A local model's speed, used to turn token counts into seconds."""
-    decode_tps: float = 41.0     # GB10, one sequence
+    decode_tps: float = 41.0  # GB10 defaults
     prefill_tps: float = 3000.0
     ctx_cap: int = 32768
 
@@ -41,7 +34,6 @@ GB10 = Speed()
 
 
 def step_table(steps: pd.DataFrame, speed: Speed = GB10, tool_cap_s: float = 600.0) -> pd.DataFrame:
-    """Seconds per step in the model, in local tools, waiting on remote tools, and on a person."""
     first = steps.tools.map(lambda t: t[0] if hasattr(t, "__len__") and len(t) else None)
     cat = first.map(lambda x: category(x) if isinstance(x, str) else "none")
     T = steps.T_s.clip(upper=tool_cap_s)
@@ -55,7 +47,7 @@ def step_table(steps: pd.DataFrame, speed: Speed = GB10, tool_cap_s: float = 600
         "shell_s": T.where(cat.eq("shell") & ~human, 0.0),
         "wait_s": T.where(cat.isin(WAIT_TOOLS) & ~human, 0.0),
         "human_s": T.where(human, 0.0),
-        # token-seconds of KV cache left idle while the agent is away
+        # KV tokens * seconds the agent is away
         "idle_kv": (steps.ctx_tokens.fillna(0).clip(upper=speed.ctx_cap)
                     * T.where(~steps.is_last, 0.0)),
         "ctx": steps.ctx_tokens.fillna(0),
@@ -63,7 +55,7 @@ def step_table(steps: pd.DataFrame, speed: Speed = GB10, tool_cap_s: float = 600
 
 
 def features(steps: pd.DataFrame, speed: Speed = GB10, tool_cap_s: float = 600.0) -> pd.DataFrame:
-    """One row per request. active_s leaves out time spent waiting on a person."""
+    """One row per request. active_s doesn't count human waits."""
     st = step_table(steps, speed, tool_cap_s)
     away = st.tool_s + st.wait_s
     g = st.assign(away=away, longest=away).groupby("request_id")
@@ -89,9 +81,9 @@ def features(steps: pd.DataFrame, speed: Speed = GB10, tool_cap_s: float = 600.0
     return f
 
 
-# The first matching rule wins.
+# first match wins
 STRATA = {
-    "chat":       "tool_s + wait_s < 1",        # runs no tools
+    "chat":       "tool_s + wait_s < 1",
     "llm-bound":  "tool_share < 0.2",
     "balanced":   "tool_share <= 0.7",
     "tool-bound": "tool_share > 0.7",
@@ -107,7 +99,6 @@ def stratum(f: pd.DataFrame) -> pd.Series:
 
 
 def summary(f: pd.DataFrame) -> pd.DataFrame:
-    """Each group's share of the requests and of each kind of time."""
     tot = f[["active_s", "llm_s", "shell_s", "wait_s", "idle_kv"]].sum()
     g = f.groupby("stratum")
     s = pd.DataFrame({
@@ -129,8 +120,7 @@ def summary(f: pd.DataFrame) -> pd.DataFrame:
 
 def sample(f: pd.DataFrame, n: int, where: str | None = None, seed: int = 0,
            by_time: bool = False) -> list[int]:
-    """n distinct request ids matching `where`, a DataFrame.query string. With by_time,
-    a request's chance of being picked is proportional to its active time."""
+    # by_time: pick requests with prob. proportional to active time
     pool = (f.query(where) if where else f).sort_index()
     if len(pool) < n:
         raise ValueError(f"only {len(pool)} requests match {where!r}")
@@ -142,8 +132,7 @@ def sample(f: pd.DataFrame, n: int, where: str | None = None, seed: int = 0,
 
 
 def capped(steps: pd.DataFrame, cap_s: float) -> pd.DataFrame:
-    """Drop tool time spent waiting on a person, and clip L and T at cap_s. Longer gaps
-    are idle time, such as a sleeping laptop."""
+    # zero out human waits and clip L/T (longer gaps are e.g. a laptop asleep)
     df = steps.copy()
     df.loc[df.human_wait, "T_s"] = 0.0
     df["L_s"] = df.L_s.clip(upper=cap_s)
@@ -152,7 +141,8 @@ def capped(steps: pd.DataFrame, cap_s: float) -> pd.DataFrame:
 
 
 def headroom(steps: pd.DataFrame, L: pd.Series | None = None) -> dict:
-    """Headroom over the trace. Pass L to use a local model's step times."""
+    """H1 = sum min(L,T) / sum(L+T), Hu = min(sum L, sum T) / sum(L+T).
+    max speedup is 1/(1-H). L defaults to the trace's own model times."""
     L = steps.L_s if L is None else L
     T = steps.T_s
     total = L.sum() + T.sum()

@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def host() -> str:
-    """Machine tag that keeps results from different hardware apart, e.g. Apple-M4."""
+    # e.g. "Apple-M4", used to separate results per machine
     chip = ""
     if platform.system() == "Darwin":
         chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"],

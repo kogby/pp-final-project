@@ -1,4 +1,4 @@
-"""Shared matplotlib style for the figures."""
+# shared plot style
 
 from __future__ import annotations
 

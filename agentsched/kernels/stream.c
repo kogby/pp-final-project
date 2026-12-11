@@ -1,9 +1,5 @@
-// Memory-streaming kernel: a[i] = b[i] + s*c[i], split across threads.
-//
-//   stream <threads> <MiB per array> <passes>
-//
-// Each thread sweeps its part of the arrays <passes> times and the program prints the
-// bandwidth it reached.
+// STREAM-style triad (a = b + s*c) over a few threads, prints bandwidth.
+// usage: stream <threads> <MiB per array> <passes>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +15,7 @@ typedef struct {
   double *a, *b, *c;
   size_t n;
   long passes;
-  double secs;  // sweep time, after first touch
+  double secs;
 } job_t;
 
 static void *run(void *p) {
@@ -27,7 +23,7 @@ static void *run(void *p) {
   for (size_t i = 0; i < j->n; i++) { j->b[i] = 1.0; j->c[i] = 2.0; j->a[i] = 0.0; }
   double t0 = now();
   for (long k = 0; k < j->passes; k++) {
-    double s = 3.0 + (double)k;  // changes every pass, so the compiler cannot merge passes
+    double s = 3.0 + (double)k;  // so the compiler can't merge passes
     for (size_t i = 0; i < j->n; i++) j->a[i] = j->b[i] + s * j->c[i];
   }
   j->secs = now() - t0;

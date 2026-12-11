@@ -1,9 +1,6 @@
-"""Trace statistics: request shape, the tool-time tail, single-agent headroom, and
-request groups.
+"""Trace stats for the background section (request shape, tool tail, headroom, groups).
 
-    uv run experiments/workload.py
-
-Writes results/workload/.
+uv run experiments/workload.py
 """
 
 from __future__ import annotations
@@ -17,7 +14,7 @@ from agentsched.plot import SERIES, plt, save
 from agentsched.traces import category, load_steps, tool_calls
 
 OUT = ROOT / "results/workload"
-CAP_S = 1800      # longer gaps are idle time, such as a sleeping laptop
+CAP_S = 1800  # anything longer is probably a laptop asleep
 
 
 def request_shape(steps: pd.DataFrame) -> pd.DataFrame:
@@ -44,11 +41,10 @@ def tool_table(tc: pd.DataFrame) -> pd.DataFrame:
 
 
 def tail_figure(tc: pd.DataFrame) -> None:
-    """Plot the share of tool time held by the longest calls."""
     s = np.sort(tc.tool_wall_latency_ms.dropna().to_numpy() / 1000)[::-1]
     call_frac = np.arange(1, len(s) + 1) / len(s)
     time_frac = np.cumsum(s) / s.sum()
-    i = int((s >= 60).sum())    # calls of 60 s or longer
+    i = int((s >= 60).sum())  # number of calls >= 60s
     fig, ax = plt.subplots(figsize=(4.2, 3))
     ax.plot(call_frac * 100, time_frac * 100, color=SERIES[0])
     ax.plot([call_frac[i - 1] * 100], [time_frac[i - 1] * 100], "o", color=SERIES[0])
@@ -63,7 +59,7 @@ def tail_figure(tc: pd.DataFrame) -> None:
 
 
 def headroom_table(steps: pd.DataFrame) -> pd.DataFrame:
-    """Headroom with the recorded cloud model, and with each local model in llm_rates."""
+    # cloud model from the trace + every local model in llm_rates
     st = w.capped(steps, CAP_S)
     rows = [{"llm": "cloud (recorded)", "cap_s": CAP_S, **w.headroom(st)}]
     rates = ROOT / "results/llm_rates/rates.csv"

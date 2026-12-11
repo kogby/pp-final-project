@@ -1,11 +1,9 @@
-"""The programs that replay trace tool calls.
+"""Tools we run in place of the trace's tool calls (the trace has no tool inputs).
 
-The trace has no tool inputs, so each recorded call becomes one of these programs,
-picked by category and sized by duration. The synthetic tools take "{n}" work units,
-so under contention a run takes longer instead of doing less.
+Synthetic tools take {n} work units, so contention makes them slower, not shorter.
 
-    python -m agentsched.toolsuite setup    # fetch the workspace, build the kernels
-    python -m agentsched.toolsuite          # list the tools
+python -m agentsched.toolsuite setup   # clone workspace + build kernels
+python -m agentsched.toolsuite         # list tools
 """
 
 from __future__ import annotations
@@ -26,7 +24,7 @@ KERNELS = Path(__file__).parent / "kernels"
 BIN = WS / "bin"
 NCPU = os.cpu_count() or 4
 PY = sys.executable
-# clang++ on the M4; the GB10 has only g++
+# no clang++ on the GB10
 CXX = os.environ.get("CXX") or shutil.which("clang++") or "g++"
 
 LLAMA = WS / "llama.cpp"
@@ -38,8 +36,8 @@ class Tool:
     name: str
     argv: tuple[str, ...]
     cwd: Path = WS
-    reset: tuple[str, ...] = ()  # runs before each call, so every call does the same work
-    n: int = 0                   # default work units; 0 for a fixed program
+    reset: tuple[str, ...] = ()  # run before each call (e.g. cmake clean)
+    n: int = 0  # default units, 0 = fixed program
 
     def cmd(self, n: int | None = None) -> list[str]:
         k = str(self.n if n is None else n)
@@ -53,11 +51,10 @@ def _tools() -> dict[str, Tool]:
     inc = ("-Iinclude", "-Iggml/include", "-Isrc")
     tools = [
         Tool("sleep", ("sleep", "{n}"), n=5),
-        # one core, n million loop iterations
+        # 1 core, n million iterations
         Tool("spin", (PY, "-c", SPIN, "{n}"), n=500),
-        # all cores, n passes over 768 MiB
+        # all cores, n passes over 3x256 MiB
         Tool("stream", (str(BIN / "stream"), str(NCPU), "256", "{n}"), n=1500),
-        # the same work on fewer threads
         *[Tool(f"stream-{t}", (str(BIN / "stream"), str(t), "256", "{n}"), n=1500)
           for t in (1, 2, 4)],
         Tool("grep", ("rg", "-c", "--no-messages", "ggml_tensor|llama_", "."), LLAMA),
@@ -66,7 +63,7 @@ def _tools() -> dict[str, Tool]:
         Tool("build", ("cmake", "--build", "build", "-j", str(NCPU), "--target", "llama"),
              LLAMA, reset=("cmake", "--build", "build", "--target", "clean")),
         Tool("test", (PY, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider"), PYREPO),
-        # one core, n join/group/sort passes over 25M rows (2.4 GB) or 8M rows (0.85 GB)
+        # 25M rows ~2.4GB, 8M rows ~0.85GB
         Tool("pandas", (PY, str(KERNELS / "pandas_job.py"), "25", "{n}"), n=4),
         Tool("pandas-small", (PY, str(KERNELS / "pandas_job.py"), "8", "{n}"), n=14),
     ]
@@ -78,12 +75,11 @@ TOOLS = _tools()
 
 @dataclass(frozen=True)
 class Cost:
-    """Time of k work units run alone: s0 + k * u. A fixed program has s0 = 0 and u = one run."""
+    """time alone for k units = s0 + k*u"""
     s0: float
     u: float
 
     def units(self, d: float) -> int:
-        """The number of units whose time alone is closest to d seconds."""
         return max(0, round((d - self.s0) / self.u))
 
     def wall(self, k: int) -> float:
@@ -91,7 +87,7 @@ class Cost:
 
 
 def calibrate(names, reps: int = 3, verbose: bool = True) -> dict[str, Cost]:
-    """Fit each tool's Cost from runs alone at two sizes (median of reps)."""
+    # fit s0, u from two sizes (median of reps)
     def once(t: Tool, k: int | None) -> float:
         if t.reset:
             subprocess.run(t.reset, cwd=t.cwd, capture_output=True)

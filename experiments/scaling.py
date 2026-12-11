@@ -1,14 +1,12 @@
 """Equal agents sharing one machine, for several numbers of agents and policies.
 
-    uv run experiments/scaling.py --n 1 2 4 8 12 --policies naive stagger selective --tag nsweep
-    uv run experiments/scaling.py --ctx 32768 --slots 2 --n 2 3 4 6 \
+uv run experiments/scaling.py --n 1 2 4 8 12 --policies naive stagger selective --tag nsweep
+uv run experiments/scaling.py --ctx 32768 --slots 2 --n 2 3 4 6 \
         --offload resident drop lru tool oracle --tag e3-tool120
 
-One agent first replays every request alone, which gives each request's time alone.
-Each run then records throughput, p95 request time and each request's slowdown. With
---slots, the server holds only that many KV caches and agents share them under each
---offload mode. Every run replays the same requests.
-Writes results/scaling/<host>[-tag]/.
+First replays every request with one agent (the "solo" run) to get each request's
+time alone. --slots limits how many KV caches the server holds, and --offload picks
+what happens when there are more agents than slots.
 """
 
 from __future__ import annotations
@@ -31,7 +29,6 @@ KINDS = ["decode", "prefill", "tool", "wait"]
 
 
 def slowdown(log: pd.DataFrame, alone: pd.Series) -> dict:
-    """Per-request slowdown against the solo run, and where a request's time went."""
     req = log[log.kind == "request"]
     s = (req.t1 - req.t0) / req.rid.map(alone)
     per = (log.t1 - log.t0).groupby(log.kind).sum() / len(req)
@@ -76,7 +73,7 @@ def main() -> None:
     sreq = solo[solo.kind == "request"].set_index("rid")
     alone = sreq.t1 - sreq.t0
     rows, slow = [], []
-    for n in a.n:   # reference with no contention: every request at its time alone
+    for n in a.n:  # "ideal" = no contention at all
         act = alone[[r.rid for agent in per_agent[:n] for r in agent]]
         rows.append({"policy": "ideal", "agents": n, "requests": len(act),
                      "throughput_rpm": n * 60 / alone.mean(),

@@ -1,11 +1,9 @@
 """How much model work slows a CPU tool, by kind of model work and server thread count.
 
-    caffeinate -i uv run experiments/tool_vs_llm.py
-    caffeinate -i uv run experiments/tool_vs_llm.py --threads 4 --tools grep compile build test \
-        --tag real
+uv run experiments/tool_vs_llm.py
+uv run experiments/tool_vs_llm.py --threads 4 --tools grep compile build test --tag real
 
-Each tool is timed alone, then while the server runs long decodes or fresh 4k-token
-prompts. Writes results/tool_vs_llm/<host>[-tag]/.
+Times each tool alone and while the server is busy with decode or prefill.
 """
 
 from __future__ import annotations
