@@ -2,7 +2,7 @@
 
     caffeinate -i uv run experiments/tool_vs_llm.py --threads 4 1
     caffeinate -i uv run experiments/tool_vs_llm.py --threads 4 --tools grep compile build test \
-        --tag real          # real programs (needs `python -m agentsched.toolsuite setup`)
+        --tag real                  # real programs (needs `python -m agentsched.toolsuite setup`)
 
 Times each tool alone, then while one background client keeps the server busy with
   decode   long generations from a short prompt (bandwidth-bound GPU work)
@@ -17,27 +17,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import random
 import time
 
 import pandas as pd
 
-from agentsched.llm import Client, server
-from agentsched.profile import host
+from agentsched import ROOT, host
+from agentsched.llm import busy, server
 from agentsched.replay import run_tool
 from agentsched.toolsuite import calibrate
-from agentsched.traces import ROOT
-
-
-async def load(url: str, mode: str, stop: asyncio.Event) -> None:
-    c = Client(url)
-    rng = random.Random(1)
-    while not stop.is_set():
-        if mode == "decode":
-            await c.complete([rng.randrange(1000, 30000) for _ in range(64)], 256, slot=0)
-        else:
-            await c.complete([rng.randrange(1000, 30000) for _ in range(4000)], 1, slot=0)
-    await c.close()
 
 
 async def timed(tool: str, reps: int, units: int) -> list[float]:
@@ -51,7 +38,7 @@ async def timed(tool: str, reps: int, units: int) -> list[float]:
 
 async def session(url: str, mode: str, tools: dict, reps: int) -> list[dict]:
     stop = asyncio.Event()
-    bg = asyncio.create_task(load(url, mode, stop)) if mode != "none" else None
+    bg = asyncio.create_task(busy(url, mode, stop)) if mode != "none" else None
     if bg:
         await asyncio.sleep(3)
     rows = []
@@ -89,7 +76,7 @@ def main() -> None:
     d.to_csv(out / "runs.csv", index=False)
     print(d[d["mode"] != "none"].groupby(["threads", "mode", "tool"]).slowdown.median()
           .unstack().round(2).to_string())
-    print("units:", units, "solo s:", d[d["mode"] == "none"].groupby("tool").wall_s.median().round(2).to_dict())
+
 
 if __name__ == "__main__":
     main()

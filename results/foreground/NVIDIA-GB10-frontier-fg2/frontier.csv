@@ -1,7 +1,0 @@
-policy,runs,fg_slowdown_median,bg_work_vs_naive_median,total_work_vs_naive_median
-fg-lane,3,1.562,0.917,0.932
-naive,3,1.529,1.0,1.0
-fg-busy-50,3,1.209,0.453,0.65
-fg-gang-50,3,1.167,0.649,0.81
-fg-busy-25,3,1.082,0.312,0.579
-fg-lane-protect,3,0.975,0.003,0.475

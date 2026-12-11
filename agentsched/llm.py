@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import random
 import subprocess
 import time
 from contextlib import contextmanager
@@ -27,7 +28,7 @@ from pathlib import Path
 
 import httpx
 
-from agentsched.traces import ROOT
+from agentsched import ROOT
 
 MODEL = Path(os.environ.get("AGENTSCHED_MODEL", ROOT / "data/models/Qwen3-8B-Q4_K_M.gguf"))
 SLOT_DIR = ROOT / "data/slots"
@@ -134,16 +135,14 @@ class Client:
         await self.http.aclose()
 
 
-async def _smoke(url: str) -> None:
+async def busy(url: str, mode: str, stop: asyncio.Event) -> None:
+    """Keep the server busy until stop is set: "decode" streams long generations from a
+    short prompt (bandwidth-bound), "prefill" sends fresh 4k-token prompts (compute-bound)."""
     c = Client(url)
-    ctx = list(range(1000, 1512))
-    r = await c.complete(ctx, 32, slot=0)
-    print({k: v for k, v in r.items() if k != "tokens"})
-    r = await c.complete(ctx + r["tokens"] + list(range(2000, 2128)), 32, slot=0)
-    print({k: v for k, v in r.items() if k != "tokens"}, "(second step should reuse the cache)")
+    rng = random.Random(1)
+    while not stop.is_set():
+        if mode == "decode":
+            await c.complete([rng.randrange(1000, 30000) for _ in range(64)], 256, slot=0)
+        else:
+            await c.complete([rng.randrange(1000, 30000) for _ in range(4000)], 1, slot=0)
     await c.close()
-
-
-if __name__ == "__main__":
-    with server(2, 4096, log=ROOT / "data/llama-server.log") as u:
-        asyncio.run(_smoke(u))

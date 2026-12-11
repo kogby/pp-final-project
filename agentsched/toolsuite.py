@@ -1,4 +1,4 @@
-"""Real and synthetic tools that stand in for trace tool calls.
+"""Real and synthetic tools that replay trace tool calls.
 
 Trace inputs are stripped, so each recorded call is mapped to one of these by
 category and duration. Every tool is an unmodified program run as a subprocess.
@@ -7,8 +7,8 @@ Synthetic tools (spin, stream, pandas) do a fixed amount of work: "{n}" in argv
 is the number of work units, so under contention a run takes longer instead of
 doing less. A Cost fitted by calibrate() gives the alone wall time of n units.
 
-    python -m agentsched.toolsuite setup        # fetch workspace, build kernels
-    python -m agentsched.toolsuite run NAME [N] # run one tool (N work units) with profiling
+    python -m agentsched.toolsuite setup    # fetch the workspace, build the kernels
+    python -m agentsched.toolsuite          # list the tools
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from agentsched.traces import ROOT
+from agentsched import ROOT
 
 WS = ROOT / "data/workspace"
 KERNELS = Path(__file__).parent / "kernels"
@@ -39,7 +39,6 @@ PYREPO = WS / "more-itertools"
 @dataclass(frozen=True)
 class Tool:
     name: str
-    category: str      # trace category it stands for
     argv: tuple[str, ...]
     cwd: Path = WS
     reset: tuple[str, ...] = ()  # run before each call to make it repeatable
@@ -50,11 +49,6 @@ class Tool:
         k = str(self.n if n is None else n)
         return [str(a).replace("{n}", k) for a in self.argv]
 
-    def run(self, **kw) -> subprocess.CompletedProcess:
-        if self.reset:
-            subprocess.run(self.reset, cwd=self.cwd, capture_output=True)
-        return subprocess.run(self.cmd(), cwd=self.cwd, capture_output=True, text=True, **kw)
-
 
 SPIN = "import sys\nfor _ in range(int(sys.argv[1]) * 1_000_000): pass"
 
@@ -62,24 +56,24 @@ SPIN = "import sys\nfor _ in range(int(sys.argv[1]) * 1_000_000): pass"
 def _tools() -> dict[str, Tool]:
     inc = ("-Iinclude", "-Iggml/include", "-Isrc")
     tools = [
-        Tool("sleep", "synthetic", ("sleep", "{n}"), n=5),
+        Tool("sleep", ("sleep", "{n}"), n=5),
         # one core: n million loop iterations (~10 ms each on M5 Pro)
-        Tool("spin", "synthetic", (PY, "-c", SPIN, "{n}"), n=500),
+        Tool("spin", (PY, "-c", SPIN, "{n}"), n=500),
         # all cores, 768 MiB: n triad passes (~3.3 ms each on M5 Pro, ~0.3 s to fault in)
-        Tool("stream", "synthetic", (str(BIN / "stream"), str(NCPU), "256", "{n}"), n=1500),
+        Tool("stream", (str(BIN / "stream"), str(NCPU), "256", "{n}"), n=1500),
         # Same total work on fewer threads: a throttle knob for a bandwidth-heavy tool.
-        *[Tool(f"stream-{t}", "synthetic", (str(BIN / "stream"), str(t), "256", "{n}"), n=1500)
+        *[Tool(f"stream-{t}", (str(BIN / "stream"), str(t), "256", "{n}"), n=1500)
           for t in (1, 2, 4)],
-        Tool("grep", "read", ("rg", "-c", "--no-messages", "ggml_tensor|llama_", "."), LLAMA),
-        Tool("compile", "shell", (CXX, "-std=c++17", "-O2", *inc, "-c",
-                                  "src/llama-model.cpp", "-o", "/dev/null"), LLAMA),
-        Tool("build", "shell", ("cmake", "--build", "build", "-j", str(NCPU), "--target", "llama"),
+        Tool("grep", ("rg", "-c", "--no-messages", "ggml_tensor|llama_", "."), LLAMA),
+        Tool("compile", (CXX, "-std=c++17", "-O2", *inc, "-c", "src/llama-model.cpp",
+                         "-o", "/dev/null"), LLAMA),
+        Tool("build", ("cmake", "--build", "build", "-j", str(NCPU), "--target", "llama"),
              LLAMA, reset=("cmake", "--build", "build", "--target", "clean")),
-        Tool("test", "shell", (PY, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider"), PYREPO),
+        Tool("test", (PY, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider"), PYREPO),
         # one core, random access: n join/group/sort passes over 25M rows (2.4 GB, ~1.2 s
         # each on M5 Pro) or 8M rows (0.85 GB, ~0.36 s each)
-        Tool("pandas", "shell", (PY, str(KERNELS / "pandas_job.py"), "25", "{n}"), n=4),
-        Tool("pandas-small", "shell", (PY, str(KERNELS / "pandas_job.py"), "8", "{n}"), n=14),
+        Tool("pandas", (PY, str(KERNELS / "pandas_job.py"), "25", "{n}"), n=4),
+        Tool("pandas-small", (PY, str(KERNELS / "pandas_job.py"), "8", "{n}"), n=14),
     ]
     return {t.name: t for t in tools}
 
@@ -154,17 +148,8 @@ def setup() -> None:
 
 
 if __name__ == "__main__":
-    from agentsched.profile import profile
-
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "list"
-    if cmd == "setup":
+    if sys.argv[1:] == ["setup"]:
         setup()
-    elif cmd == "run":
-        t = TOOLS[sys.argv[2]]
-        if t.reset:
-            subprocess.run(t.reset, cwd=t.cwd, capture_output=True)
-        n = int(sys.argv[3]) if len(sys.argv) > 3 else None
-        print(profile(t.cmd(n), cwd=t.cwd))
     else:
         for t in TOOLS.values():
-            print(f"{t.name:12s} {t.category:9s} {' '.join(t.cmd())}")
+            print(f"{t.name:12s} {' '.join(t.cmd())}")
