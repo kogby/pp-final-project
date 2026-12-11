@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from agentsched.headroom import capped, headroom
+from agentsched.workloads import capped, headroom
 from agentsched.replay import Shape, build_requests
 from agentsched.toolsuite import TOOLS, Cost
 
@@ -27,7 +27,7 @@ def test_headroom_one_step_and_unlimited():
 def test_cap_and_human_wait():
     df = steps([1, 1], [100, 0])
     df.loc[0, "human_wait"] = True
-    assert capped(df, None).T_s.sum() == 0
+    assert capped(df, 1000).T_s.sum() == 0
     df.loc[0, "human_wait"] = False
     assert capped(df, 10).T_s.max() == 10
 
@@ -55,40 +55,3 @@ def test_cost_and_fixed_work_command():
     spin = TOOLS["spin"]
     assert spin.cmd(7)[-1] == "7" and spin.cmd()[-1] == str(spin.n)
     assert TOOLS["grep"].n == 0 and "{n}" not in " ".join(TOOLS["grep"].cmd())
-
-
-def test_interference_pins_and_summary():
-    from experiments.interference import argv, parse_pins, summarize
-
-    pins = parse_pins(["spin=17"])
-    assert pins == {"spin": 17}
-    assert argv("spin", pins) == ["taskset", "-c", "17", *TOOLS["spin"].cmd()]
-    assert argv("sleep", pins) == TOOLS["sleep"].cmd()
-    for bad in ("spin", "spin=x", "nope=3"):
-        with pytest.raises(ValueError):
-            parse_pins([bad])
-    cards = pd.DataFrame({"round": [0, 1, 2], "tool": "spin", "batch": 4,
-                          "tool_slowdown": [1.0, 1.2, 0.9], "decode_slowdown": [1.0, 1.0, 1.1],
-                          "decode_tps_alone": [100.0, 120.0, 110.0]})
-    (s,) = summarize(cards).itertuples()
-    assert (s.rounds, s.tool_slowdown_median, s.tool_slowdown_min, s.tool_slowdown_max) == \
-        (3, 1.0, 0.9, 1.2)
-    assert s.decode_slowdown_max == 1.1 and s.decode_tps_alone_median == 110.0
-
-
-def test_selective_pauses_only_for_heavy_tools():
-    import asyncio
-
-    from agentsched.replay import POLICIES, Stagger
-
-    async def waits(pol, tool):
-        pol.tool_start(0, tool)
-        t0 = asyncio.get_running_loop().time()
-        await pol.before_chunk(1)
-        return asyncio.get_running_loop().time() - t0
-
-    sel = POLICIES["selective"]()
-    assert sel.name == "selective" and sel.heavy == {"stream"}
-    assert asyncio.run(waits(POLICIES["selective"](max_wait_s=0.05), "pandas-small")) < 0.02
-    assert asyncio.run(waits(POLICIES["selective"](max_wait_s=0.05), "stream")) >= 0.04
-    assert asyncio.run(waits(Stagger(max_wait_s=0.05), "pandas-small")) >= 0.04

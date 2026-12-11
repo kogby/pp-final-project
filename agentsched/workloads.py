@@ -1,19 +1,14 @@
-"""Workload selection: per-request features, strata, and synthetic requests.
+"""Trace workload analysis: single-agent headroom, per-request features, and groups.
 
-Tool time in TraceLab is concentrated: the median request has no shell time and
-the top 20% of requests hold 98% of it. A uniform sample is therefore mostly
-LLM time and leaves a scheduler little to act on, while a sample chosen for
-"room" is not representative. So we stratify requests by what they stress,
-report every stratum with its share of the corpus, and generate synthetic
-requests inside a stratum when a sweep needs more control.
+Tool time in TraceLab is concentrated: the median request has no shell time and the
+top 20% of requests hold 98% of it. Requests are therefore grouped by their share of
+tool time, and experiments sample requests from a group.
 
-    features(steps, llm)        one row per request
-    STRATA / stratum(f)         mutually exclusive classes by tool share
-    sample(f, n, where=...)     request ids from a stratum (or any filter)
-    synthesize(steps, f, ...)   bootstrap new requests from a stratum's steps
-
-Synthetic requests have negative request ids and the same columns that
-replay.build_requests reads, so they replay like real ones.
+Headroom of overlapping one agent's own steps, for steps with LLM time L_i and tool
+time T_i (time-weighted over the corpus):
+    one-step   H1 = sum_i min(L_i, T_i)        / sum_i (L_i + T_i)
+    unlimited  Hu = min(sum_i L_i, sum_i T_i)  / sum_i (L_i + T_i)
+The speedup is bounded by 1 / (1 - H).
 """
 
 from __future__ import annotations
@@ -24,7 +19,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from agentsched.tools import category
+from agentsched.traces import category
 
 MACHINE_TOOLS = {"shell", "read", "edit", "plan", "other", "mcp"}  # work that runs locally
 WAIT_TOOLS = {"web", "subagent"}                                  # waits on something remote
@@ -136,27 +131,16 @@ def summary(f: pd.DataFrame) -> pd.DataFrame:
     return s.reindex([k for k in STRATA if k in s.index])
 
 
-def select(f: pd.DataFrame, where: str | None) -> pd.DataFrame:
-    """Rows matching `where`: a stratum name, a DataFrame.query string, or None (all)."""
-    if not where:
-        return f
-    return f[f.stratum.eq(where)] if where in STRATA else f.query(where)
-
-
 def sample(f: pd.DataFrame, n: int, where: str | None = None, seed: int = 0,
-           max_active_s: float | None = None, by_time: bool = False) -> list[int]:
-    """n distinct request ids matching `where`.
+           by_time: bool = False) -> list[int]:
+    """n distinct request ids matching `where` (a DataFrame.query string, or None for all).
 
-    by_time draws each request with probability proportional to its active time,
-    so the sample represents where the machine spends its time rather than the
-    request count (58% of requests are tool-free chats holding 11% of the time).
+    by_time draws each request with probability proportional to its active time, so the
+    sample represents where the machine spends its time rather than the request count.
     """
-    pool = select(f, where)
-    if max_active_s is not None:
-        pool = pool[pool.active_s <= max_active_s]
+    pool = (f.query(where) if where else f).sort_index()
     if len(pool) < n:
         raise ValueError(f"only {len(pool)} requests match {where!r}")
-    pool = pool.sort_index()
     if by_time:
         rng = np.random.default_rng(seed)
         p = pool.active_s.to_numpy() / pool.active_s.sum()
@@ -164,40 +148,24 @@ def sample(f: pd.DataFrame, n: int, where: str | None = None, seed: int = 0,
     return random.Random(seed).sample(list(pool.index), n)
 
 
-def synthesize(steps: pd.DataFrame, f: pd.DataFrame, n: int, where: str | None = None,
-               seed: int = 0, tool_scale: float = 1.0, tool_share: float | None = None,
-               speed: Speed = GB10, max_steps: int | None = None) -> pd.DataFrame:
-    """Bootstrap n synthetic requests from the steps of matching requests.
+def capped(steps: pd.DataFrame, cap_s: float) -> pd.DataFrame:
+    """Drop T for steps waiting on a human; clip L and T at cap_s (longer gaps are idle
+    time such as a sleeping laptop or an unattended approval prompt)."""
+    df = steps.copy()
+    df.loc[df.human_wait, "T_s"] = 0.0
+    df["L_s"] = df.L_s.clip(upper=cap_s)
+    df["T_s"] = df.T_s.clip(upper=cap_s)
+    return df
 
-    Each request takes a step count from a random matching request, then draws that
-    many step rows (with replacement, all columns kept together) from the pool.
-    tool_scale multiplies every tool duration; tool_share instead rescales each
-    request's machine-tool time so tools take that fraction of its active time.
-    Returns rows in the steps schema with request ids -1, -2, ...
-    """
-    rng = np.random.default_rng(seed)
-    rids = select(f, where).index
-    pool = steps[steps.request_id.isin(rids) & ~steps.is_last]
-    lasts = steps[steps.request_id.isin(rids) & steps.is_last]
-    lengths = f.loc[rids, "steps"].to_numpy()
-    if max_steps:
-        lengths = np.minimum(lengths, max_steps)
-    out = []
-    for i in range(n):
-        k = int(rng.choice(lengths))
-        body = pool.iloc[rng.integers(0, len(pool), size=max(k - 1, 0))]
-        last = lasts.iloc[rng.integers(0, len(lasts), size=1)]
-        req = pd.concat([body, last], ignore_index=True)
-        T = req.T_s * tool_scale
-        if tool_share is not None:
-            st = step_table(req.assign(request_id=0), speed)
-            machine = st.tool_s > 0
-            L, W, M = st.llm_s.sum(), st.wait_s.sum(), st.tool_s.sum()
-            if M > 0 and 0 < tool_share < 1:
-                want = tool_share * (L + W) / (1 - tool_share)   # machine time that hits the share
-                T = T.where(~machine, T * want / M)
-        rid = -(i + 1)
-        out.append(req.assign(
-            T_s=T, request_id=rid, step=np.arange(len(req)), is_last=np.arange(len(req)) == len(req) - 1,
-            session_id=f"synth{seed}-{i}", round_index=np.arange(len(req))))
-    return pd.concat(out, ignore_index=True)
+
+def headroom(steps: pd.DataFrame, L: pd.Series | None = None) -> dict:
+    """Corpus headroom. Pass `L` to replace the recorded LLM time with a local model's."""
+    L = steps.L_s if L is None else L
+    T = steps.T_s
+    total = L.sum() + T.sum()
+    one = np.minimum(L, T).sum()
+    per_req = pd.DataFrame({"llm": L, "tool": T, "r": steps.request_id}).groupby("r").sum()
+    unl = np.minimum(per_req.llm, per_req.tool).sum()
+    h1, hu = one / total, unl / total
+    return {"requests": len(per_req), "tool_share": T.sum() / total,
+            "H_one": h1, "bound_one": 1 / (1 - h1), "H_unl": hu, "bound_unl": 1 / (1 - hu)}

@@ -3,7 +3,7 @@
 N agents share one llama-server. Each agent replays recorded TraceLab requests:
 for every step it prefills the step's new tokens, decodes exactly the recorded
 output tokens, then runs the tool work mapped from the recorded tool call.
-A Policy decides when decode chunks and tools may start. A SlotPool decides
+A Policy decides when decode chunks may start. A SlotPool decides
 which agents keep their KV cache in one of the server's S slots; with fewer
 slots than agents, an idle agent's KV is dropped or saved to SSD (see SlotPool).
 
@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 import pandas as pd
 
 from agentsched.llm import SLOT_DIR, Client
-from agentsched.tools import category
+from agentsched.traces import category
 from agentsched.toolsuite import TOOLS, Cost
 
 # ---------------------------------------------------------------- workload
@@ -64,21 +64,17 @@ class Shape:
     max_gap_s: float = 0.0       # replay gaps between a session's requests up to this
 
 
-# Which suite tool stands for each trace category. "sleep" = pure wait. The synthetic
-# mix uses the 8M-row pandas job: 0.33 s units fit short calls better than 1.1 s
-# units, and N agents running it at once need 0.85 GB each instead of 2.4 GB.
-TOOLMIX = {
-    "synthetic": {"shell": ["spin", "stream", "pandas-small"], "read": ["spin"],
-                  "edit": ["sleep"]},
-    "real": {"shell": ["compile", "test", "pandas", "build"], "read": ["grep"], "edit": ["sleep"]},
-}
+# Which suite tools replay each trace category ("sleep" = a plain wait). Shell calls
+# use the 8M-row pandas job: its 0.33 s units fit short calls better than 1.1 s units,
+# and N agents running it at once need 0.85 GB each instead of 2.4 GB.
+TOOLMIX = {"shell": ["spin", "stream", "pandas-small"], "read": ["spin"], "edit": ["sleep"]}
+TOOL_NAMES = {t for v in TOOLMIX.values() for t in v}
 
 
 def build_requests(steps: pd.DataFrame, request_ids, tool_s: dict[str, Cost],
-                   shape: Shape, mix: str = "synthetic", seed: int = 0) -> list[Request]:
+                   shape: Shape, seed: int = 0) -> list[Request]:
     """Turn trace requests into replayable scripts. tool_s: each tool's calibrated Cost."""
     rng = random.Random(seed)
-    table = TOOLMIX[mix]
     gaps = request_gaps(steps) if shape.max_gap_s > 0 else {}
     out = []
     for rid in request_ids:
@@ -96,7 +92,7 @@ def build_requests(steps: pd.DataFrame, request_ids, tool_s: dict[str, Cost],
                 tools = r.tools if hasattr(r.tools, "__len__") else []
                 cat = category(tools[0]) if len(tools) else "shell"
                 d = min(r.T_s, shape.max_tool_s) * shape.time_scale
-                choices = table.get(cat, ["sleep"])
+                choices = TOOLMIX.get(cat, ["sleep"])
                 tool = rng.choice(choices)
                 if tool != "sleep":
                     c = tool_s[tool]
@@ -133,8 +129,7 @@ def sample_requests(steps: pd.DataFrame, n: int, seed: int = 0, min_tools: int =
 
 
 class Policy:
-    """Scheduling hooks. The default is Naive: never wait."""
-    name = "naive"
+    """Scheduling hooks. The default is Unscheduled: never wait."""
 
     def __init__(self):
         self.running: dict[int, str] = {}   # agent -> tool currently running
@@ -142,8 +137,8 @@ class Policy:
     async def before_chunk(self, agent: int, phase: str = "decode") -> None:
         pass
 
-    async def before_tool(self, agent: int, tool: str) -> None:
-        pass
+    def after_chunk(self, agent: int) -> None:
+        """Called when the chunk admitted by before_chunk has finished."""
 
     def tool_start(self, agent: int, tool: str) -> None:
         self.running[agent] = tool
@@ -157,28 +152,24 @@ class Policy:
     def llm_end(self, agent: int) -> None:
         pass
 
-    def tool_proc(self, agent: int, proc) -> None:
-        """A tool process (its own process group) has started for `agent`."""
-
     def chunk_size(self, agent: int, default: int | None) -> int | None:
         return default
-
-    def after_chunk(self, agent: int) -> None:
-        """Called when the chunk admitted by before_chunk has finished."""
 
     def prefill_piece(self, agent: int) -> int:
         """Send this agent's new prompt tokens in pieces of this size (0 = at once)."""
         return 0
 
 
-class Stagger(Policy):
-    """Pause decoding while any non-sleep tool runs, up to max_wait_s per chunk."""
-    name = "stagger"
+class Pause(Policy):
+    """Always-pause: hold decode chunks while a tool runs, up to max_wait_s per chunk.
 
-    def __init__(self, max_wait_s: float = 2.0, heavy: set[str] | None = None):
+    heavy limits the pause to those tools (Selective-pause); None pauses for every tool
+    except sleep.
+    """
+
+    def __init__(self, heavy: set[str] | None = None, max_wait_s: float = 2.0):
         super().__init__()
-        self.max_wait_s = max_wait_s
-        self.heavy = heavy  # None = every tool except sleep
+        self.heavy, self.max_wait_s = heavy, max_wait_s
         self.idle = asyncio.Event()
         self.idle.set()
 
@@ -204,122 +195,51 @@ class Stagger(Policy):
             self.idle.set()
 
 
-class Selective(Stagger):
-    """Stagger, but pause decoding only for tools whose data card shows they slow decode.
-
-    GB10 cards (results/interference/NVIDIA-GB10): the bandwidth hog `stream` slows decode
-    1.45-1.56x; spin, pandas and pandas-small stay within 5%. So decode keeps running
-    beside those, and pauses (up to max_wait_s per chunk) only while `stream` runs.
-    The real-program tools (compile, build, test) have no cards yet and count as light.
-    """
-    name = "selective"
-    HEAVY = frozenset({"stream"})
-
-    def __init__(self, max_wait_s: float = 2.0):
-        super().__init__(max_wait_s, heavy=set(self.HEAVY))
-
-
-HEAVY_TOOLS = {"spin", "stream", "stream-1", "stream-2", "stream-4", "pandas", "pandas-small"}
+# Tools whose interference profile shows they slow decode (GB10: stream slows decode
+# 1.45x; spin and pandas stay within 5%). Selective-pause pauses only for these.
+SLOWS_DECODE = {"stream"}
+# Tools that use the CPU or memory hard enough to be slowed by GPU work.
+HEAVY_TOOLS = {"spin", "stream", "pandas", "pandas-small"}
 
 
 class Foreground(Policy):
     """One interactive agent (agent 0) and background agents that fill its gaps.
 
-    prio        while the foreground is in an LLM step, background agents do not
-                start new decode chunks (they leave the batch)
-    suspend     while the foreground generates, background tools in `hold` are
-                paused: new ones wait to start, running ones get SIGSTOP. The hold
-                has no time limit, so with a busy foreground it starves the background
-    tool_hold   also hold them while the foreground runs a heavy tool of its own
-    protect     limit background LLM work while the foreground runs a tool in
-                protect_set (default PROTECT): on this SoC GPU work slows CPU tools.
-                protect_k background agents may still run LLM steps (0 = none), and
-                protect_phase "prefill" blocks only prefill (decode continues)
-    protect_duty instead of blocking, let background LLM chunks start only in the
-                first `protect_duty` of every `duty_period` seconds while protecting,
-                capping the GPU's busy fraction (and its share of the SoC power budget)
-    protect_busy  measured version of the same cap: while protecting, one background
-                chunk runs at a time, and after a chunk that took t seconds the next
-                one waits t*(1-b)/b, so the GPU is busy at most a fraction b of the time
-    gang_s      with protect_busy: background chunks that ask within gang_s of the
-                first one join its burst, so they decode as one batch; the next burst
-                waits (burst length)*(1-b)/b. Batched decode costs about the same GPU
-                time as one stream, so this buys background work for free
-    bg_chunk    background decode chunk (tokens), so it yields to the foreground fast
-    bg_piece    background prefills are sent in pieces of this many tokens, so a
-                long prefill cannot block the foreground for more than one piece
+    While the interactive agent is in a model step, background agents start no new
+    chunks (LLM priority). Background agents decode in short chunks and prefill in
+    pieces, so they yield quickly. While the interactive agent runs a heavy tool,
+    background model work is limited by one of:
+      block      no background model work (Block background LLM)
+      busy=b     one background chunk at a time, and after a chunk that took t seconds
+                 the next waits t*(1-b)/b, so the GPU is busy at most a fraction b
+                 (GPU cap b)
+      gang_s     with busy: chunks that ask within gang_s of the first join its burst,
+                 so they decode as one batch (Batched GPU cap b)
     """
-    name = "foreground"
-    SUSPEND = {"stream", "stream-1", "stream-2", "stream-4"}
-    PROTECT = {"pandas", "pandas-small"}
 
-    def __init__(self, suspend: bool = False, protect: bool = False, prio: bool = False,
-                 tool_hold: bool = False, hold: set[str] | None = None,
-                 protect_set: set[str] | None = None, protect_k: int = 0,
-                 protect_phase: str = "all", protect_duty: float | None = None,
-                 duty_period: float = 2.0, protect_busy: float | None = None,
-                 gang_s: float | None = None,
-                 bg_chunk: int | None = None, bg_piece: int = 0, fg: int = 0):
+    def __init__(self, block: bool = False, busy: float | None = None,
+                 gang_s: float | None = None, bg_chunk: int = 8, bg_piece: int = 256):
         super().__init__()
-        self.fg, self.suspend, self.protect, self.prio = fg, suspend, protect, prio
-        self.tool_hold, self.bg_chunk, self.bg_piece = tool_hold, bg_chunk, bg_piece
-        self.hold = self.SUSPEND if hold is None else hold
-        self.protect_set = self.PROTECT if protect_set is None else protect_set
-        self.protect_k, self.protect_phase = protect_k, protect_phase
-        self.protect_duty, self.duty_period = protect_duty, duty_period
-        self.protect_busy = protect_busy
-        self.gang_s = gang_s
-        self.inflight: set[int] = set()     # background agents running paced chunks
-        self.busy_t0 = 0.0                  # start of the current burst
-        self.next_ok = 0.0                  # earliest start of the next paced chunk
-        self.bg_llm: set[int] = set()      # background agents admitted while protecting
-        self.cv = asyncio.Condition()
+        self.block, self.busy, self.gang_s = block, busy, gang_s
+        self.bg_chunk, self.bg_piece = bg_chunk, bg_piece
         self.fg_llm = False
         self.fg_tool: str | None = None
-        self.clear = asyncio.Event()        # set = background may decode
+        self.inflight: set[int] = set()     # background agents running paced chunks
+        self.busy_t0 = 0.0                  # start of the current burst
+        self.next_ok = 0.0                  # earliest start of the next paced burst
+        self.cv = asyncio.Condition()
+        self.clear = asyncio.Event()        # set = background may run model work
         self.clear.set()
-        self.tools_ok = asyncio.Event()     # set = background may start held tools
-        self.tools_ok.set()
-        self.procs: dict[int, object] = {}  # background agent -> running tool process
-        self.stopped: set[int] = set()
-
-    def _holding(self) -> bool:
-        return self.suspend and (self.fg_llm or (self.tool_hold and self.fg_tool in self.hold))
 
     def _protecting(self) -> bool:
-        return self.protect and self.fg_tool in self.protect_set
+        return (self.block or self.busy is not None) and self.fg_tool in HEAVY_TOOLS
 
     def _update(self) -> None:
-        block = self.prio and self.fg_llm
-        self.clear.clear() if block else self.clear.set()
-        if not self._protecting():
-            self.bg_llm.clear()
-        self._notify()
-        if self._holding():
-            self.tools_ok.clear()
-            for a, t in self.running.items():
-                if a != self.fg and t in self.hold and a not in self.stopped:
-                    self._signal(a, signal.SIGSTOP)
-                    self.stopped.add(a)
+        if self.fg_llm or (self.block and self._protecting()):
+            self.clear.clear()
         else:
-            self.tools_ok.set()
-            for a in list(self.stopped):
-                self._signal(a, signal.SIGCONT)
-            self.stopped.clear()
-
-    def _signal(self, a: int, sig) -> None:
-        p = self.procs.get(a)
-        if p is not None and p.returncode is None:
-            try:
-                os.killpg(p.pid, sig)
-            except ProcessLookupError:
-                pass
-
-    def chunk_size(self, agent: int, default: int | None) -> int | None:
-        return default if agent == self.fg or self.bg_chunk is None else self.bg_chunk
-
-    def prefill_piece(self, agent: int) -> int:
-        return 0 if agent == self.fg else self.bg_piece
+            self.clear.set()
+        self._notify()
 
     def _notify(self) -> None:
         async def go():
@@ -330,201 +250,84 @@ class Foreground(Policy):
         except RuntimeError:
             pass
 
-    def _admit(self, agent: int, phase: str) -> bool:
-        if not self._protecting():
-            return True
-        if self.protect_duty is not None or self.protect_busy is not None:
-            return True                     # limited in time instead
-        if self.protect_phase == "prefill" and phase != "prefill":
-            return True
-        if agent in self.bg_llm:
-            return True
-        if len(self.bg_llm) < self.protect_k:
-            self.bg_llm.add(agent)
-            return True
-        return False
+    def chunk_size(self, agent: int, default: int | None) -> int | None:
+        return default if agent == 0 else self.bg_chunk
 
-    async def _duty_wait(self) -> bool:
-        """Sleep until the duty window is open; True if it had to wait."""
-        waited = False
-        while self.protect_duty is not None and self._protecting():
-            t = time.monotonic() % self.duty_period
-            if t < self.protect_duty * self.duty_period:
-                break
-            waited = True
-            await asyncio.sleep(self.duty_period - t)
-        return waited
+    def prefill_piece(self, agent: int) -> int:
+        return 0 if agent == 0 else self.bg_piece
 
     async def before_chunk(self, agent: int, phase: str = "decode") -> None:
-        if agent == self.fg:
+        if agent == 0:
             return
         while True:
             await self.clear.wait()
-            if self._admit(agent, phase):
-                if await self._duty_wait():
-                    continue                # state may have changed while asleep
-                if self.protect_busy is not None and self._protecting():
-                    now = time.monotonic()
-                    join = (self.inflight and self.gang_s is not None
-                            and now - self.busy_t0 <= self.gang_s)
-                    if self.inflight and not join:
-                        async with self.cv:
-                            await self.cv.wait_for(
-                                lambda: not self.inflight or not self._protecting())
-                        continue
-                    dt = 0.0 if join else self.next_ok - now
-                    if dt > 0:
-                        try:                # wake early if protection ends
-                            async with self.cv:
-                                await asyncio.wait_for(
-                                    self.cv.wait_for(lambda: not self._protecting()), dt)
-                        except asyncio.TimeoutError:
-                            pass
-                        continue
-                    if not self.clear.is_set():
-                        continue
-                    if not self.inflight:
-                        self.busy_t0 = time.monotonic()
-                    self.inflight.add(agent)
-                    return
-                if self.clear.is_set():
-                    return
-                continue
-            async with self.cv:
-                await self.cv.wait_for(lambda: self._admit(agent, phase))
-            if self.clear.is_set():
+            if self.busy is None or not self._protecting():
                 return
-
-    async def before_tool(self, agent: int, tool: str) -> None:
-        if agent != self.fg and self.suspend and tool in self.hold:
-            await self.tools_ok.wait()
+            now = time.monotonic()
+            join = (self.inflight and self.gang_s is not None
+                    and now - self.busy_t0 <= self.gang_s)
+            if self.inflight and not join:
+                async with self.cv:
+                    await self.cv.wait_for(lambda: not self.inflight or not self._protecting())
+                continue
+            dt = 0.0 if join else self.next_ok - now
+            if dt > 0:
+                try:                        # wake early if protection ends
+                    async with self.cv:
+                        await asyncio.wait_for(
+                            self.cv.wait_for(lambda: not self._protecting()), dt)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            if not self.clear.is_set():
+                continue
+            if not self.inflight:
+                self.busy_t0 = time.monotonic()
+            self.inflight.add(agent)
+            return
 
     def after_chunk(self, agent: int) -> None:
         if agent in self.inflight:
             self.inflight.discard(agent)
             if not self.inflight:
-                now, b = time.monotonic(), self.protect_busy
+                now, b = time.monotonic(), self.busy
                 self.next_ok = now + (now - self.busy_t0) * (1 - b) / b
             self._notify()
 
     def llm_start(self, agent: int) -> None:
-        if agent == self.fg:
+        if agent == 0:
             self.fg_llm = True
             self._update()
 
     def llm_end(self, agent: int) -> None:
-        if agent == self.fg:
+        if agent == 0:
             self.fg_llm = False
             self._update()
-        elif agent in self.bg_llm:
-            self.bg_llm.discard(agent)
-            self._notify()
 
     def tool_start(self, agent, tool):
         super().tool_start(agent, tool)
-        if agent == self.fg:
+        if agent == 0:
             self.fg_tool = tool
             self._update()
 
     def tool_end(self, agent, tool):
         super().tool_end(agent, tool)
-        self.procs.pop(agent, None)
-        self.stopped.discard(agent)
-        if agent == self.fg:
+        if agent == 0:
             self.fg_tool = None
             self._update()
 
-    def tool_proc(self, agent, proc) -> None:
-        if agent != self.fg:
-            self.procs[agent] = proc
-            if agent in self.stopped or (self._holding() and self.running.get(agent) in self.hold):
-                self._signal(agent, signal.SIGSTOP)   # started just as the hold began
-                self.stopped.add(agent)
 
-
-def foreground(variant: str) -> Foreground:
-    """Named variants used by experiments/foreground.py. All give the foreground an
-    exclusive LLM lane (prio, 8-token background decode chunks, 256-token prefill pieces)
-    and differ in how they limit background LLM work while the foreground runs a heavy
-    tool. None of them holds background tools: holding them for as long as the foreground
-    is busy starved the background (the foreground is busy nearly all the time).
-    """
-    lane = dict(prio=True, bg_chunk=8, bg_piece=256, suspend=False)
-    prot = dict(lane, protect=True, protect_set=HEAVY_TOOLS)
-    return {
-        # LLM priority only: background LLM work continues during foreground tools
-        "fg-lane": lambda: Foreground(**lane),
-        # no background LLM work during foreground heavy tools
-        "fg-lane-protect": lambda: Foreground(**prot),
-        # block only background prefill (the most power-hungry phase on the M4)
-        "fg-protect-prefill": lambda: Foreground(**prot, protect_phase="prefill"),
-        # ablation: let k=1 background agent keep running
-        "fg-protect-k1": lambda: Foreground(**prot, protect_k=1),
-        # cap the GPU's busy fraction: by start window (duty) or by measured time (busy)
-        **{f"fg-duty-{int(d * 100)}": (lambda d=d: Foreground(**prot, protect_duty=d))
-           for d in (0.1, 0.25, 0.5)},
-        **{f"fg-busy-{int(b * 100)}": (lambda b=b: Foreground(**prot, protect_busy=b))
-           for b in (0.1, 0.25, 0.5)},
-        # busy cap with ganged bursts, so background decode batches
-        **{f"fg-gang-{int(b * 100)}": (lambda b=b: Foreground(**prot, protect_busy=b, gang_s=0.15))
-           for b in (0.25, 0.5)},
-    }[variant]()
-
-
-FG_VARIANTS = ["fg-lane", "fg-lane-protect", "fg-protect-prefill", "fg-protect-k1",
-               *(f"fg-{k}-{d}" for k in ("duty", "busy") for d in (10, 25, 50)),
-               "fg-gang-25", "fg-gang-50"]
-
-
-class Gate(Policy):
-    """Phase-aware admission: all KV stays resident, but at most `llm` agents run an
-    LLM step and at most `tools` heavy CPU tools run at once. An agent keeps its LLM
-    place for the whole step (prefill and every decode chunk). Waits (sleep, web,
-    subagent) are never limited, so agents in them overlap freely."""
-    name = "gate"
-    HEAVY = {"spin", "stream", "stream-1", "stream-2", "stream-4", "pandas", "pandas-small"}
-
-    def __init__(self, llm: int = 2, tools: int = 1):
-        super().__init__()
-        self.k_llm, self.k_tools = llm, tools
-        self.llm: set[int] = set()
-        self.cv = asyncio.Condition()
-
-    def _heavy(self) -> int:
-        return sum(t in self.HEAVY for t in self.running.values())
-
-    async def before_chunk(self, agent: int, phase: str = "decode") -> None:
-        if agent in self.llm:
-            return
-        async with self.cv:
-            await self.cv.wait_for(lambda: len(self.llm) < self.k_llm)
-            self.llm.add(agent)
-
-    async def before_tool(self, agent: int, tool: str) -> None:
-        if tool not in self.HEAVY:
-            return
-        async with self.cv:
-            await self.cv.wait_for(lambda: self._heavy() < self.k_tools)
-            self.running[agent] = tool      # reserve before anyone else passes
-
-    def _wake(self) -> None:
-        async def notify():
-            async with self.cv:
-                self.cv.notify_all()
-        asyncio.get_event_loop().create_task(notify())
-
-    def llm_end(self, agent: int) -> None:
-        self.llm.discard(agent)
-        self._wake()
-
-    def tool_end(self, agent, tool):
-        super().tool_end(agent, tool)
-        self._wake()
-
-
-POLICIES = {"naive": Policy, "stagger": Stagger, "selective": Selective,
-            **{v: (lambda v=v: foreground(v)) for v in FG_VARIANTS},
-            **{f"gate-{l}-{t}": (lambda l=l, t=t: Gate(l, t)) for l in (1, 2, 3, 4) for t in (1, 2, 4)}}
+# Names as in the results files; report names in comments.
+POLICIES = {
+    "naive": Policy,                                              # Unscheduled
+    "stagger": Pause,                                             # Always-pause
+    "selective": lambda: Pause(heavy=SLOWS_DECODE),               # Selective-pause
+    "fg-lane": Foreground,                                        # LLM priority
+    "fg-busy-50": lambda: Foreground(busy=0.5),                   # GPU cap 50%
+    "fg-busy-25": lambda: Foreground(busy=0.25),                  # GPU cap 25%
+    "fg-gang-50": lambda: Foreground(busy=0.5, gang_s=0.15),      # Batched GPU cap 50%
+    "fg-lane-protect": lambda: Foreground(block=True),            # Block background LLM
+}
 
 # ---------------------------------------------------------------- KV residency
 
@@ -543,7 +346,7 @@ class SlotPool:
                 (with S < N this is an admission limit of S agents)
       drop      evict the least recently used idle agent; it re-prefills on return
       lru       like drop, but save the victim's KV to SSD and restore it on
-                return. This is Hibana's reactive policy.
+                return
       tool      evict only agents expected to stay away: in a web/subagent/human
                 wait at once, in shell or other tools after tau seconds (ski
                 rental); never in read/edit/plan. Save to SSD, restore on return.
@@ -715,7 +518,7 @@ class Log:
         return pd.DataFrame(self.rows)
 
 
-async def run_tool(tool: str, reps: int, on_proc=None) -> None:
+async def run_tool(tool: str, reps: int) -> None:
     if tool == "sleep":
         await asyncio.sleep(reps / 1000)
         return
@@ -731,16 +534,13 @@ async def run_tool(tool: str, reps: int, on_proc=None) -> None:
                                                  stdout=asyncio.subprocess.DEVNULL,
                                                  stderr=asyncio.subprocess.DEVNULL,
                                                  start_new_session=True)
-        if on_proc:
-            on_proc(p)
         try:
             await p.wait()
         except asyncio.CancelledError:
-            for sig in (signal.SIGCONT, signal.SIGKILL):   # it may be stopped
-                try:
-                    os.killpg(p.pid, sig)
-                except ProcessLookupError:
-                    pass
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             raise
 
 
@@ -818,15 +618,11 @@ class Agent:
     async def tool_step(self, rid: int, i: int, step: Step) -> None:
         tool = step.tool
         assert tool is not None
-        w0 = self.log.now()
-        await self.pol.before_tool(self.aid, tool)
         t0 = self.log.now()
-        if t0 - w0 > 1e-3:
-            self.log.add(agent=self.aid, rid=rid, step=i, kind="wait", t0=w0, t1=t0)
         self.pol.tool_start(self.aid, tool)
         self.pool.away(self.aid, step.cat or "shell", step.dur_s)
         try:
-            await run_tool(tool, step.reps, lambda p: self.pol.tool_proc(self.aid, p))
+            await run_tool(tool, step.reps)
         finally:
             self.pol.tool_end(self.aid, tool)
         self.log.add(agent=self.aid, rid=rid, step=i, kind="tool", tool=tool, cat=step.cat,

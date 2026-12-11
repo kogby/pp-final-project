@@ -17,11 +17,33 @@ from pathlib import Path
 import duckdb
 import pandas as pd
 
-from agentsched.tools import CATEGORIES
+from agentsched import ROOT
 
-ROOT = Path(__file__).resolve().parent.parent
 DB = ROOT / "data/tracelab/syfi_coding_trace.duckdb"
 CACHE = ROOT / "data/tracelab/steps.parquet"
+
+# Trace tool names by category. "human" is time a person spends answering.
+CATEGORIES = {
+    "shell": {"exec_command", "Bash", "shell", "shell_command", "write_stdin",
+              "BashOutput", "KillShell", "local_shell"},
+    "read": {"Read", "Grep", "Glob", "LS", "view_image", "NotebookRead"},
+    "edit": {"Edit", "Write", "MultiEdit", "apply_patch", "NotebookEdit"},
+    "web": {"WebFetch", "WebSearch", "web_search"},
+    "subagent": {"Agent", "Task", "TaskOutput", "wait_agent", "spawn_agent"},
+    "human": {"AskUserQuestion", "request_user_input"},
+    "plan": {"TaskUpdate", "TaskCreate", "TaskList", "TaskGet", "TodoWrite",
+             "update_plan", "ExitPlanMode", "EnterPlanMode"},
+}
+_LOOKUP = {name: cat for cat, names in CATEGORIES.items() for name in names}
+
+
+def category(tool_name: str | None) -> str:
+    if tool_name is None:
+        return "other"
+    if tool_name.startswith("mcp__"):
+        return "mcp"
+    return _LOOKUP.get(tool_name, "other")
+
 
 INPUT_EVENTS = "('user_message', 'tool_result')"
 OUTPUT_EVENTS = "('reasoning', 'text', 'tool_call')"

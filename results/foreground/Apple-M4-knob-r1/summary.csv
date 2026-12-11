@@ -1,7 +1,0 @@
-policy,bg,fg_requests,fg_latency_mean_s,fg_latency_max_s,fg_span_s,bg_work_s,bg_work_per_s,bg_requests_done,fg_slowdown
-alone,0,2,61.435,68.726,132.888,0.000,0.000,0,1.000
-fg-lane-hold,3,2,112.982,117.069,235.984,202.106,0.856,1,1.839
-fg-protect-prefill,3,2,79.351,80.851,168.722,75.160,0.445,0,1.292
-fg-protect-k1,3,2,118.468,123.984,246.955,230.063,0.932,1,1.928
-fg-lane-protect,3,2,71.818,80.397,153.654,27.480,0.179,0,1.169
-naive,3,2,238.199,260.307,486.419,539.191,1.108,5,3.877

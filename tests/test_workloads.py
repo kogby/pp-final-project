@@ -36,22 +36,9 @@ def test_features_and_strata():
 
 def test_sample_by_stratum_query_and_time():
     f = w.features(trace(), SPEED)
-    assert w.sample(f, 1, "tool-bound") == [2]
+    assert w.sample(f, 1, "stratum == 'tool-bound'") == [2]
     assert w.sample(f, 2, "llm_s >= 10", seed=3) in ([0, 1], [1, 0])
     with pytest.raises(ValueError):
-        w.sample(f, 2, "balanced")
+        w.sample(f, 2, "stratum == 'balanced'")
     picks = [w.sample(f, 1, by_time=True, seed=s)[0] for s in range(200)]
     assert picks.count(2) > picks.count(0)          # 83 s of active time vs 10 s
-
-
-def test_synthesize_shape_and_tool_share():
-    t = trace()
-    f = w.features(t, SPEED)
-    syn = w.synthesize(t, f, 5, "tool-bound", seed=1, tool_share=0.5, speed=SPEED)
-    assert sorted(syn.request_id.unique()) == [-5, -4, -3, -2, -1]
-    for _, r in syn.groupby("request_id"):
-        assert r.is_last.sum() == 1 and r.is_last.iloc[-1]
-    fs = w.features(syn, SPEED)
-    machine = fs[fs.tool_s > 0]
-    assert len(machine) and np.allclose(machine.tool_s / (machine.llm_s + machine.tool_s
-                                                          + machine.wait_s), 0.5)

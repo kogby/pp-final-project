@@ -1,2 +1,0 @@
-policy,offload,slots,agents,requests,makespan_s,throughput_rpm,active_p50_s,active_p95_s,decode_tps,prefill_tokens,prefill_s,tool_s,wait_s,slot_wait_s,n_save,save_s,n_restore,restore_s,n_prefetch,prefetch_s,n_drop
-gate-1-4,resident,4,4,4,398.98109599994496,0.6015322590623018,326.2004700419493,395.52086487491613,14.74883751115859,26450,251.70008399999998,182.85407445766032,673.4039570833556,0.0,0,0.0,0,0.0,0,0.0,0
