@@ -2,6 +2,7 @@
 *.pdf
 !docs/proposal.pdf
 !docs/milestone.pdf
+!docs/final.pdf
 .venv/
 __pycache__/
 data/*
